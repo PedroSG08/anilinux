@@ -7,6 +7,8 @@ en la TUI.  Es la misma operación que el menú «Sincronizar mis listas», pero
 automática y **no destructiva**: una respuesta vacía o un fallo de red nunca
 borra favoritos, progreso ni listas locales.
 """
+import time
+
 from .api import ApiError, parse_lists, parse_user
 
 _LIST_KEYS = ("f", "favorites", "w", "watching", "wl", "watchLater",
@@ -40,7 +42,7 @@ def _valid_lists_payload(payload):
     return any(k in payload for k in _LIST_KEYS)
 
 
-def _replay(api, db, session):
+def _replay(api, db, session, deadline=None):
     """Reintenta las operaciones pendientes.
 
     Devuelve ``(ok, total, enviadas)``, donde ``enviadas`` son las filas que
@@ -49,6 +51,8 @@ def _replay(api, db, session):
     pending = db.pending_sync(session.user_id)
     done, sent = [], []
     for row in pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         op = row["op"]
         try:
             if op in _SIMPLE_OPS:
@@ -133,11 +137,12 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                           updated_at=row["updated_at"])
 
 
-def sync(api, db, session):
+def sync(api, db, session, deadline=None):
     """Sincroniza perfil, cambios pendientes y listas.
 
     Devuelve ``(estado, detalle)`` donde estado es ``synced``, ``no_session``
-    o ``failed``.
+    o ``failed``.  ``deadline`` es un instante de ``time.monotonic()`` para
+    no retrasar indefinidamente el arranque de la TUI.
     """
     if not session.is_logged:
         return "no_session", "sin sesión iniciada"
@@ -153,13 +158,15 @@ def sync(api, db, session):
     uid = session.user_id
 
     # 2) Cambios que no llegaron al servidor (modo sin conexión, etc.).
-    replayed, total_pending, sent = _replay(api, db, session)
+    replayed, total_pending, sent = _replay(api, db, session, deadline)
 
     # 3) Copia de seguridad de lo que hay en local antes de fusionar.
     local_lists = db.local_list_map(uid)
     local_progress = db.local_progress_map(uid)
 
     # 4) Listas del servidor.
+    if deadline is not None and time.monotonic() >= deadline:
+        return "failed", "listas: tiempo de espera agotado"
     try:
         payload = api.get_all_lists(session.token)
     except (ApiError, OSError) as exc:

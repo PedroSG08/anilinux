@@ -284,9 +284,12 @@ def main(argv=None):
                       os.environ.get("ANILINUX_NO_SYNC_LISTS", "").strip().lower()
                       not in ("1", "true", "yes", "on")))
         if want_sync and not args.no_sync_lists:
+            if session.is_logged:
+                log("[cuenta] Actualizando perfil y listas…")
             try:
                 status, detail = accountsync.sync(
-                    api_mod.KawaiiApi(timeout=8, retries=1), db, session)
+                    api_mod.KawaiiApi(timeout=5, retries=1), db, session,
+                    deadline=time.monotonic() + 15)
                 if status == "synced":
                     log(f"[cuenta] Listas sincronizadas: {detail}")
                 elif status == "failed" or (status == "no_session" and
