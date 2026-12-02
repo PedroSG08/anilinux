@@ -1041,14 +1041,13 @@ class App:
         """Args de mpv según la vía de vídeo. Devuelve (args, geom).
 
         En kitty fija la geometría real de la terminal (filas/cols y tamaño
-        del lienzo en px): mpv 0.41 la lee de TIOCGWINSZ y, si el pty no
-        informa ws_xpixel/ws_ypixel, asume 80x25 celdas y 320x240 px, por lo
-        que el vídeo saldría pequeño, anclado arriba y con fondo translúcido.
-        Además calculamos nosotros la celda de anclaje (CUP): mpv emite la
-        fracción 0-based que él computa por un CUP 1-based y el vídeo queda
-        ~1 celda más arriba de lo correcto. La última fila queda reservada
-        para la mini-UI; geom describe la geometría empleada (None en
-        ventana/tct). Solo usa la biblioteca estándar."""
+        del lienzo en px): mpv la lee de TIOCGWINSZ y, si el pty no informa
+        ws_xpixel/ws_ypixel, asume 80x25 celdas y 320x240 px, por lo que el
+        vídeo saldría pequeño, anclado arriba y con fondo translúcido.
+        El lienzo se coloca dejando fuera la fila del título y las dos filas
+        de la mini-UI; mpv centra el fotograma dentro del lienzo, así que el
+        vídeo nunca tapa esos controles. geom describe la geometría empleada
+        (None en ventana/tct). Solo usa la biblioteca estándar."""
         if via == "kitty":
             args = ["--vo=kitty",
                     "--vo-kitty-alt-screen=no",     # dibuja en la pantalla de
@@ -1060,66 +1059,35 @@ class App:
             except Exception:
                 rows = cols = cw = ch = 0
             if rows and cols:
-                # el lienzo del vídeo deja SIEMPRE fuera dos filas: la de la
-                # barra de progreso y la de los botones, para que el vídeo
-                # (de cualquier aspecto, incluso 4:3) nunca pueda taparlas
-                rows_ui = rows - 2 if rows >= 4 else \
-                    (rows - 1 if rows >= 3 else rows)
+                # El lienzo del vídeo se coloca entre la fila del título y
+                # las dos filas de la mini-UI.  No se usa el alto exacto del
+                # vídeo: mpv centra el fotograma dentro del lienzo y así el
+                # borde de la imagen nunca puede tapar el título, la barra
+                # ni los botones (da igual el aspecto, incluso 4:3).
+                if rows >= 5:
+                    top = 2                 # fila 1: título
+                    rows_ui = rows - 3      # filas 2 .. rows-2
+                elif rows >= 3:
+                    top = 1                 # sin banda superior para título
+                    rows_ui = 2             # filas 1 .. 2
+                else:
+                    top = 1
+                    rows_ui = 1
                 geom = {"rows": rows_ui, "cols": cols, "cw": cw, "ch": ch,
-                        "reserved": rows_ui < rows, "top": None, "left": None,
-                        "bar_y": None, "btn_y": rows}
+                        "reserved": rows_ui < rows, "top": top, "left": 1,
+                        "bar_y": rows - 1 if rows >= 4 else None,
+                        "btn_y": rows}
                 args += ["--vo-kitty-rows=%d" % rows_ui,
                          "--vo-kitty-cols=%d" % cols]
                 if cw > 0 and ch > 0:
                     args += ["--vo-kitty-width=%d" % (cw * cols),
-                             "--vo-kitty-height=%d" % (ch * rows_ui)]
-                    try:
-                        place = self._kitty_placement(rows_ui, cols, cw, ch,
-                                                      url, referer)
-                    except Exception:
-                        place = None
-                    if place:
-                        top, left, vh_fit = place
-                        args += ["--vo-kitty-top=%d" % top,
-                                 "--vo-kitty-left=%d" % left]
-                        geom["top"], geom["left"] = top, left
-                        if rows >= 4:
-                            geom["bar_y"] = rows - 1   # barra siempre a la
-                                                       # vista, bajo el vídeo
+                             "--vo-kitty-height=%d" % (ch * rows_ui),
+                             "--vo-kitty-top=%d" % top,
+                             "--vo-kitty-left=1"]
             return args, geom
         if via == "ventana":
             return ["--fullscreen"], None
         return ["--vo=tct", "--panscan=1.0"], None
-
-    def _kitty_placement(self, rows, cols, cw, ch, url, referer=""):
-        """Celdas de anclaje del vídeo kitty: (top, left, alto_px_vídeo).
-
-        mpv 0.41 calcula el anclaje del vídeo como fracción de celdas
-        (0-based) pero la emite por CUP, que es 1-based, así que el vídeo
-        queda ~1 celda más alto de la cuenta. Lo calculamos aquí: ajuste a
-        lo ancho del lienzo y centrado en vertical, usando la resolución
-        del mejor variante HLS (la misma que elige mpv con
-        --hls-bitrate=max). Si la medición no se pudo hacer (CDN bloqueado
-        o silencioso) se asume 16:9, que era el caso real de los fallos
-        anteriores; el vídeo sigue centrado en vez de pegarse arriba.
-        El alto en px (vh_fit) permite saber dónde acaba el vídeo y poner
-        la barra de progreso justo debajo (ver _mpv_video_path)."""
-        res = self._hls_aspect(url, referer)
-        if not res:
-            res = (1280, 720)               # 16:9 por defecto: igual centrado
-        vw, vh = res
-        if vw <= 0 or vh <= 0:
-            return None
-        W, H = cw * cols, ch * rows
-        vh_fit = min(H, W * vh // vw)
-        vw_fit = min(W, H * vw // vh)
-        if vh_fit <= 0 or vw_fit <= 0:
-            return None
-        y0 = (H - vh_fit) // 2
-        x0 = (W - vw_fit) // 2
-        # CUP(r) dibuja en la fila r (1-based): el vídeo empieza en el píxel
-        # y0 → redondeo de y0/ch da la celda 0-based; +1 la pasa a 1-based.
-        return ((y0 + ch // 2) // ch + 1, (x0 + cw // 2) // cw + 1, vh_fit)
 
     def _draw_player_ui(self, y_top, y_bar, y_time, y_btn, W, elapsed,
                         duration, paused, title, has_prev, has_next):
@@ -1142,7 +1110,7 @@ class App:
         bar_span = (0, 0)
         W = max(30, int(W or 80))
         te = self._fmt_time(elapsed if elapsed >= 0 else 0)
-        td = self._fmt_time(duration)
+        td = self._fmt_time(duration) if duration > 0 else "--:--"
         # caja de tiempos de ancho fijo (los dígitos avanzan dentro de ella)
         Lb = 2 * len(td) + 3
         tbox = ("%s / %s" % (te, td)).rjust(Lb)
@@ -1226,33 +1194,6 @@ class App:
             if y:
                 self.scr.write("\x1b[%d;1H%s%s" % (y, UIB, " " * W))
         self.scr.flush()
-
-    @staticmethod
-    def _hls_aspect(url, referer=""):
-        """Resolución (w, h) del mejor variante del playlist HLS, o None.
-
-        Un GET del master m3u8 y se lee RESOLUTION=WxH de las líneas
-        #EXT-X-STREAM-INF, con la de mayor área (la misma que elige mpv con
-        --hls-bitrate=max). Todo fallo, en silencio."""
-        import urllib.request as _ur
-        try:
-            headers = {"User-Agent": extractors.IOS_UA, "Accept": "*/*"}
-            if referer:
-                headers["Referer"] = referer
-            req = _ur.Request(url, headers=headers)
-            with _ur.urlopen(req, timeout=6) as r:
-                txt = r.read(262144).decode("utf-8", "replace")
-        except Exception:
-            return None
-        best = None
-        for m in re.finditer(r"RESOLUTION=(\d+)x(\d+)", txt):
-            try:
-                w, h = int(m.group(1)), int(m.group(2))
-            except ValueError:
-                continue
-            if w > 0 and h > 0 and (best is None or w * h > best[0] * best[1]):
-                best = (w, h)
-        return best
 
     def _terminal_metrics(self):
         """Tamaño de la terminal en celdas y de la celda en px.
@@ -1485,7 +1426,7 @@ class App:
         last_scrub = [0.0]               # espacia seeks durante el arrastre
         scrub = [-1.0]                   # posición visual del círculo (drag)
         ui_hidden = False                # >2 s sin mover el cursor
-        ui_t0 = [None]                   # pág: la cuenta empieza con tiempos
+        ui_t0 = [None]                   # inicio de la cuenta atrás (1er dibujo)
         try:
             try:
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
@@ -1581,8 +1522,6 @@ class App:
                 # ---------- mini-UI: mostrar / ocultar / repintar ----------
                 sec = int(elapsed) if elapsed >= 0 else -1
                 if y_btn is not None:
-                    if ui_t0[0] is None and duration > 0:
-                        ui_t0[0] = now            # arranca la cuenta atrás
                     idle = (ui_t0[0] is not None
                             and now - max(last_motion, ui_t0[0] or 0) > 2.0
                             and not paused and not drag_on)
@@ -1597,8 +1536,11 @@ class App:
                     elif not idle and ui_hidden:
                         ui_hidden = False         # el cursor volvió
                         drawn = None
-                    want = duration > 0 or elapsed < 0
-                    if not ui_hidden and not drag_on and want and \
+                    # La duración puede no llegar nunca (algunos HLS); la
+                    # UI debe mostrarse igualmente y, sobre todo, reaparecer
+                    # al mover el cursor.  La cuenta atrás empieza con el
+                    # primer dibujo, no cuando mpv informa de la duración.
+                    if not ui_hidden and not drag_on and \
                             drawn != (sec, paused, duration > 0):
                         drawn = (sec, paused, duration > 0)
                         try:
@@ -1606,6 +1548,8 @@ class App:
                                 y_top, y_bar, y_time, y_btn, W, elapsed,
                                 duration, paused, title,
                                 prev_ep is not None, next_ep is not None)
+                            if ui_t0[0] is None:
+                                ui_t0[0] = now    # arranca la cuenta atrás
                         except Exception:
                             zones, bar_span = [], (0, 0)
 
@@ -1703,6 +1647,7 @@ class App:
                                         break
                                 continue
                             continue
+                        last_motion = now   # teclado: la UI sigue visible
                         if key in ("q", "esc", "ctrl+c", "eof"):
                             act = None
                             self._ipc_send(sock, ["quit"])
