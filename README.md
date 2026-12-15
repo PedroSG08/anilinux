@@ -169,8 +169,12 @@ Al arrancar se aplican además, sin tocar los menús de Ajustes/Perfil:
   manual, que sigue disponible para forzarla al momento.
 * Si hay sesión guardada, la sincronización de la cuenta: perfil, reintento
   de cambios no confirmados (listas y progreso) y descarga de las listas
-  del servidor.  El progreso parcial se sube también al salir del
-  reproductor, no solo al reabrir.  Ojo: el servidor guarda **un solo
+  del servidor.  La descarga de listas se intenta siempre (el plazo de
+  arranque solo acota la subida de pendientes), así «Continuar viendo» se
+  actualiza al abrir sin pulsar nada; si aun así falla, la TUI avisa en el
+  pie y la hora del último intento queda en Ajustes → Estado del catálogo.
+  El progreso parcial se sube también al salir del reproductor, no solo
+  al reabrir.  Ojo: el servidor guarda **un solo
   progreso por anime** (el episodio más reciente); en local se conservan
   todos los episodios para «Continuar viendo», pero al servidor solo sube
   el último de cada anime.

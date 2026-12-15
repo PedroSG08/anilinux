@@ -223,8 +223,11 @@ def sync(api, db, session, deadline=None):
     """Sincroniza perfil, cambios pendientes y listas.
 
     Devuelve ``(estado, detalle)`` donde estado es ``synced``, ``no_session``
-    o ``failed``.  ``deadline`` es un instante de ``time.monotonic()`` para
-    no retrasar indefinidamente el arranque de la TUI.
+    o ``failed``.  ``deadline`` (``time.monotonic()``) acota solo la fase
+    de subida de pendientes: la descarga de listas del servidor se
+    intenta siempre, porque es la que actualiza Continuar viendo y las
+    listas locales; cortarla por plazo obligaba a pulsar a mano el menu
+    de Perfil en cada arranque lento.
     """
     if not session.is_logged:
         return "no_session", "sin sesión iniciada"
@@ -248,9 +251,9 @@ def sync(api, db, session, deadline=None):
     local_lists = db.local_list_map(uid)
     local_progress = db.local_progress_map(uid)
 
-    # 4) Listas del servidor.
-    if deadline is not None and time.monotonic() >= deadline:
-        return "failed", "listas: tiempo de espera agotado"
+    # 4) Listas del servidor: siempre se intenta (con sus timeouts), aunque
+    # el replay haya consumido el plazo; sin esto, Continuar viendo no
+    # recogia el progreso del servidor al arrancar.
     try:
         payload = api.get_all_lists(session.token)
     except (ApiError, OSError) as exc:

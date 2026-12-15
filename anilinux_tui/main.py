@@ -497,22 +497,41 @@ def main(argv=None):
                      (settings.get("auto_sync_lists", True) and
                       os.environ.get("ANILINUX_NO_SYNC_LISTS", "").strip().lower()
                       not in ("1", "true", "yes", "on")))
+        account_note = None
         if want_sync and not args.no_sync_lists:
             if session.is_logged:
                 log("[cuenta] Actualizando perfil y listas…")
             try:
+                # Cliente paciente y plazo solo para la subida de
+                # pendientes: la bajada de listas (Continuar viendo) se
+                # intenta siempre; antes el plazo de 15 s la cortaba y
+                # habia que pulsar a mano "Sincronizar listas" en Perfil.
                 status, detail = accountsync.sync(
-                    api_mod.KawaiiApi(timeout=5, retries=1), db, session,
-                    deadline=time.monotonic() + 15)
+                    api_mod.KawaiiApi(timeout=6, retries=2), db, session,
+                    deadline=time.monotonic() + 30)
+                db.set_meta("last_account_sync",
+                            "%s %s" % (status, time.strftime(
+                                "%Y-%m-%d %H:%M:%S")))
                 if status == "synced":
                     log(f"[cuenta] Listas sincronizadas: {detail}")
                 elif status == "failed" or (status == "no_session" and
                                             args.sync_lists):
                     log(f"[cuenta] Aviso: {detail}")
+                    account_note = detail
             except Exception as exc:
                 log(f"[cuenta] Aviso: no se pudo sincronizar ({exc})")
+                try:
+                    db.set_meta("last_account_sync",
+                                "failed " + time.strftime(
+                                    "%Y-%m-%d %H:%M:%S"))
+                except Exception:
+                    pass
+                account_note = str(exc)
 
         app = App(api_ref, db, session, settings)
+        if account_note:
+            app.flash("No se pudo sincronizar al arrancar: " +
+                      account_note, "warn")
 
         # Si al reproducir un episodio no hay servidores (o todos fallan),
         # la TUI pide un refresco: descarga el APK upstream si es nuevo,

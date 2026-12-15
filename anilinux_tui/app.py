@@ -2471,6 +2471,9 @@ class App:
         self.draw_base(None, "Sincronizando…", "")
         try:
             status, detail = accountsync.sync(self.api, self.db, self.session)
+            self.db.set_meta("last_account_sync",
+                             "%s %s" % (status, time.strftime(
+                                 "%Y-%m-%d %H:%M:%S")))
         except Exception as exc:
             self.alert(f"La sincronización falló: {exc}\n\nTus datos "
                        "locales no se han borrado.", title="Sincronizar listas")
@@ -2577,6 +2580,11 @@ class App:
             f"  lei  (último episodio):  {self.db.max_episode_id()}",
             f"  laua (animes):           {self.db.max_anime_updated()}",
             f"  lpua (players):          {self.db.max_player_updated()}",
+            "",
+            "Última sync de cuenta: " +
+            (self.db.get_meta("last_account_sync") or "(aún no)"),
+            "Última rebuild completa: " +
+            (self.db.get_meta("last_bootstrap") or "(aún no)"),
             "",
             "Base de datos: " + self.db.path,
             "Sesión: " + self.session.label + "   (config: " + config.SESSION_PATH + ")",
