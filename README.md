@@ -162,7 +162,14 @@ Terminal se actualiza solo, sin tener que recordar `--update`:
 Al arrancar se aplican además, sin tocar los menús de Ajustes/Perfil:
 
 * La sincronización incremental del catálogo (salvo `incremental_sync:
-  false` o `--no-sync`).
+  false` o `--no-sync`).  Usa el mismo endpoint que la app oficial actual
+  (`POST https://apiv2.kawaiianimes.app/api/sync`, con respaldo a la v4):
+  trae los animes/episodios nuevos que aún no están en ningún APK.  Sus
+  enlaces llegan protegidos (`kce1.*`, señuelo sin la prueba nativa
+  `catalogSyncProofV30` de `libprotection.so`): esos episodios se ven y
+  conservan tu progreso, pero reproducirlos exige la app oficial o un
+  servidor con enlace plano ya conocido, que nunca se sobrescribe con un
+  enlace protegido.
 * La **reconstrucción completa** desde el API, como mucho una vez cada
   `auto_rebuild_catalog_days` días (7 por defecto; desactívala con
   `auto_rebuild_catalog: false`).  Es la misma operación que el botón

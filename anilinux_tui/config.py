@@ -9,6 +9,10 @@ APP_VERSION = "1.0.0"
 
 # API pública de Kawaii Animes (mismo protocolo que usa la app Android)
 BASE_URL = "https://api.kawaiianimes.app/api/v4"
+# Backend actual de la app 2.1.x: su /sync trae el catalogo al dia (la v4
+# ya solo devuelve servidores).  Los enlaces llegan ofuscados (kce1.*)
+# salvo prueba nativa valida; ver extractors.resolve.
+BASE_V2_URL = "https://apiv2.kawaiianimes.app/api"
 USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
     "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"

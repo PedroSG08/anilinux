@@ -483,16 +483,41 @@ class Catalog:
             self.con.executemany(stmt, args)
         return len(args)
 
-    def apply_sync_payload(self, payload):
+    def _upsert_player_ignore(self, rows):
+        """INSERT OR IGNORE de players (enlaces protegidos kce1.*).
+
+        Un decoy kce1 nunca debe pisar un enlace bueno ya conocido; solo
+        rellena huecos (players nuevos sin nada mejor en local)."""
+        args = [r for r in (self._player_row(d) for d in rows)
+                if r[0] is not None]
+        if args:
+            self.con.executemany(
+                "INSERT OR IGNORE INTO PlayerEntity "
+                "(id, link, language, server_id, episode_id, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)", args)
+        return len(args)
+
+    def apply_sync_payload(self, payload, protect_links=False):
         """Procesa un SyncResponseDto: {'a':[], 'e':[], 'p':[], 's':[], ...}.
 
         Todo el paquete va en una transacción: si una parte falla, no se
-        confirma nada (los cursores no avanzan a medias)."""
+        confirma nada (los cursores no avanzan a medias).  Con
+        ``protect_links`` (sync apiv2), los players con enlace kce1.*
+        (protegidos/decoy sin prueba nativa) solo rellenan huecos."""
         try:
             n = 0
             n += self._upsert("anime", payload.get("a") or [])
             n += self._upsert("episode", payload.get("e") or [])
-            n += self._upsert("player", payload.get("p") or [])
+            players = payload.get("p") or []
+            if protect_links:
+                normal = [d for d in players
+                          if not str(d.get("lk") or "").startswith("kce1.")]
+                decoy = [d for d in players
+                         if str(d.get("lk") or "").startswith("kce1.")]
+                n += self._upsert("player", normal)
+                n += self._upsert_player_ignore(decoy)
+            else:
+                n += self._upsert("player", players)
             n += self._upsert("server", payload.get("s") or [])
             self.con.commit()
         except Exception:
@@ -500,17 +525,30 @@ class Catalog:
             raise
         return n
 
-    def incremental_sync(self, api_ref, progress=None):
-        """POST /sync con los cursores guardados.  Devuelve filas aplicadas."""
+    def incremental_sync(self, api_ref, progress=None, token=None):
+        """Sincroniza el catálogo con el backend actual (apiv2) y, si ese
+        falla, con la v4 heredada.  Devuelve filas aplicadas."""
         lei = int(self.max_episode_id() or 0)
         laua = self.max_anime_updated() or "1970-01-01"
         lpua = self.max_player_updated() or "1970-01-01"
         total = 0
         guard = 0
-        while guard < 200:
+        use_v2 = hasattr(api_ref, "sync_v2")
+        first = True
+        while guard < 2000:
             guard += 1
-            resp = api_ref.sync(lei, laua, lpua)
-            applied = self.apply_sync_payload(resp)
+            try:
+                if use_v2:
+                    resp = api_ref.sync_v2(lei, laua, lpua, token=token)
+                else:
+                    resp = api_ref.sync(lei, laua, lpua)
+            except Exception:
+                if first and use_v2:
+                    use_v2 = False        # respaldo: probar la v4
+                    continue
+                raise
+            first = False
+            applied = self.apply_sync_payload(resp, protect_links=use_v2)
             total += applied
             if progress:
                 progress(applied)
@@ -714,7 +752,7 @@ class Catalog:
         devuelve "" si el enlace es kp2: (ofuscado, sin página construible)
         o si el servidor no tiene embed utilizable."""
         link = (player.get("link") or "").strip()
-        if not link or link.startswith("kp2:"):
+        if not link or link.startswith("kp2:") or link.startswith("kce1."):
             return ""
         try:
             return extractors.embed_page_url(

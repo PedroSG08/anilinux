@@ -2559,7 +2559,8 @@ class App:
             applied = self.db.incremental_sync(
                 self.api,
                 progress=lambda n: self._draw_busy(
-                    "Sincronizando… (%d filas en la última página)" % n))
+                    "Sincronizando… (%d filas en la última página)" % n),
+                token=self.session.token if self.session.is_logged else None)
         except (ApiError, NetworkError) as exc:
             self.alert(str(exc), title="Sincronización incremental")
             return

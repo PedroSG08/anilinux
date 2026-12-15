@@ -396,6 +396,12 @@ def resolve(player):
         raise ResolveError("este enlace viene en formato kp2 (ofuscado) y "
                            "todavía no se puede reproducir; prueba otro "
                            "servidor del episodio")
+    if link.startswith("kce1."):
+        # Token protegido del backend actual: sin la prueba nativa valida
+        # (catalogSyncProofV30 de libprotection.so) el servidor entrega
+        # señuelos kce1.decoy-*; el enlace real exige la app oficial.
+        raise ResolveError("este enlace viene protegido (kce1) y requiere "
+                           "la app oficial; prueba otro servidor del episodio")
     
     embed = canonical_embed(player.get("server_name"), player.get("embed"))
     page = embed_page_url(embed, link)

@@ -458,7 +458,8 @@ def main(argv=None):
                 # Cliente corto: sin conexión no debe bloquear el arranque
                 # decenas de segundos reintentando (la TUI usa el suyo).
                 applied = db.incremental_sync(
-                    api_mod.KawaiiApi(timeout=5, retries=1))
+                    api_mod.KawaiiApi(timeout=5, retries=1),
+                    token=session.token if session.is_logged else None)
                 if applied or time.time() - t0 > 0.1:
                     log(f"[sync] Incremental: {applied} filas actualizadas.")
                 db.set_meta("last_sync", time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -553,7 +554,9 @@ def main(argv=None):
                 _refresh_fail["status"] = ""
             if status in ("updated", "current"):
                 try:
-                    db.incremental_sync(api_ref)
+                    db.incremental_sync(
+                        api_ref,
+                        token=session.token if session.is_logged else None)
                 except Exception:
                     pass
             return status

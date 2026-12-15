@@ -65,8 +65,9 @@ class KawaiiApi:
     # transporte
     # ------------------------------------------------------------------ #
     def _call(self, method, path, body=None, token=None, query=None,
-              content_type="application/json", idempotent=True):
-        url = self.base + path
+              content_type="application/json", idempotent=True,
+              base=None, extra_headers=None):
+        url = (base or self.base) + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
         data = None
@@ -83,6 +84,8 @@ class KawaiiApi:
             headers["Content-Type"] = content_type
         if token:
             headers["Authorization"] = "Bearer " + token
+        if extra_headers:
+            headers.update(extra_headers)
 
         last_exc = None
         for attempt in range(self.retries):
@@ -98,6 +101,12 @@ class KawaiiApi:
                         raise ApiError(resp.status, payload.get("code", ""),
                                        payload.get("msg") or
                                        payload.get("message") or "")
+                    # Formato de error JSON:API (backend v2): {errors:[...]}
+                    if isinstance(payload, dict) and payload.get("errors"):
+                        first = payload["errors"][0] or {}
+                        raise ApiError(resp.status, first.get("code", ""),
+                                       first.get("detail") or
+                                       first.get("title") or "")
                     return payload
             except urllib.error.HTTPError as exc:
                 # Reintentar solo fallos transitorios (rate-limit / 5xx);
@@ -152,6 +161,22 @@ class KawaiiApi:
         laua/lpua = última fecha de actualización de animes/players)."""
         return self._call("POST", "/sync", body={
             "lei": str(int(lei)), "laua": str(laua), "lpua": str(lpua),
+        })
+
+    def sync_v2(self, lei, laua, lpua, token=None):
+        """Sync del backend actual de la app (apiv2): mismo DTO y cursores
+        que la v4, pero con el catálogo al día (la v4 ya no lo sirve).
+
+        Sin la prueba nativa válida (`catalogSyncProofV30` de
+        libprotection.so) el servidor devuelve los enlaces como
+        `kce1.decoy-*`; los metadatos (animes/episodios) sí son reales.
+        Funciona con y sin token."""
+        return self._call("POST", "/sync", body={
+            "lei": str(int(lei)), "laua": str(laua), "lpua": str(lpua),
+        }, token=token, base=config.BASE_V2_URL, extra_headers={
+            "X-Kawaii-Catalog-Platform": "android",
+            "X-Kawaii-Catalog-Format": "json",
+            "X-Kawaii-Native-Catalog": "native-proof-v2",
         })
 
     # ------------------------------------------------------------------ #
