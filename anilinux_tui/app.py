@@ -57,6 +57,43 @@ class App:
         self.flash_ts = 0.0
         self._restore = None
         self._previewing = False
+        self._catalog_refresher = None   # refresco de catálogo al reproducir
+        self._refreshing = False         # guard anti-reentrada
+
+    def set_catalog_refresher(self, fn):
+        """Registra el refresco de catálogo (main) para reintentar al
+        reproducir: descarga el APK upstream si es nuevo y lo fusiona."""
+        self._catalog_refresher = fn
+
+    def _try_refresh_catalog(self, ep=None):
+        """Fuerza una comprobación del catálogo upstream; True si se hizo.
+
+        Lo usa el flujo de reproducción cuando un episodio no tiene
+        servidores o todos fallan: el catálogo local puede estar atrasado
+        respecto al GitHub de la app oficial.  El llamador decide si
+        reintentar (una sola vez por reproducción)."""
+        if self._catalog_refresher is None or self._refreshing:
+            return False
+        self._refreshing = True
+        try:
+            if ep is not None:
+                try:
+                    y, x, h, w = self.draw_base(
+                        None, f"Ep {ep.get('number')} · actualizar catálogo",
+                        HINT_BACK)
+                    self.scr.move(y + 2, x + 2)
+                    self.scr.write(
+                        C.OK + "▶ Buscando servidores: actualizando "
+                        "catálogo desde GitHub…" + C.RESET)
+                    self.scr.flush()
+                except Exception:
+                    pass
+            status = self._catalog_refresher()
+        except Exception:
+            return False
+        finally:
+            self._refreshing = False
+        return status in ("updated", "current")
 
     # ================================================================= #
     # ciclo principal
@@ -843,8 +880,12 @@ class App:
         start_ms > 0 reanuda el capítulo en esa posición (Inicio → Continuar
         viendo)."""
         langs = self.db.languages_for_episode(ep["id"])
+        if not langs and self._try_refresh_catalog(ep):
+            langs = self.db.languages_for_episode(ep["id"])
         if not langs:
-            self.alert("No hay servidores disponibles para este episodio.",
+            self.alert("No hay servidores disponibles para este episodio.\n\n"
+                       "El catálogo está actualizado; si el episodio es muy "
+                       "reciente, espera unos minutos e inténtalo de nuevo.",
                        title="Reproducir")
             return
         if len(langs) == 1:
@@ -874,32 +915,47 @@ class App:
 
     def play_episode(self, anime, ep, lang, start_ms=0):
         """Reproducción única: prueba los servidores del idioma en orden y
-        abre el primero que funcione, con mpv dentro de esta misma ventana."""
-        players = [p for p in self.db.players_for_episode(ep["id"])
-                   if str(p["language"]) == str(lang)]
-        if not players:
-            self.alert("No hay servidores para ese idioma.", title="Reproducir")
-            return
+        abre el primero que funcione, con mpv dentro de esta misma ventana.
+
+        Si no hay servidores utilizables, se fuerza una actualización del
+        catálogo desde el GitHub upstream (APK nuevo + sync del API) y se
+        reintenta una sola vez antes de rendirse."""
         if not shutil.which("mpv"):
             self.alert("mpv no está instalado.\n\n"
                        "Instálalo con: sudo apt install mpv", title="mpv")
             return
         label = config.LANGUAGE_LABELS.get(str(lang), lang)
-        errors = []
-        for i, p in enumerate(players):
-            srv = p.get("server_name") or f"Servidor {p['server_id']}"
-            self.draw_probe(ep, label, srv, i, len(players))
-            res, err = extractors.try_resolve(p, timeout=extractors.TIMEOUT)
-            if res is None:
-                errors.append(f"{srv}: {err}")
+        refreshed = False
+        while True:
+            players = [p for p in self.db.players_for_episode(ep["id"])
+                       if str(p["language"]) == str(lang)]
+            errors = []
+            for i, p in enumerate(players):
+                srv = p.get("server_name") or f"Servidor {p['server_id']}"
+                self.draw_probe(ep, label, srv, i, len(players))
+                res, err = extractors.try_resolve(
+                    p, timeout=extractors.TIMEOUT)
+                if res is None:
+                    errors.append(f"{srv}: {err}")
+                    continue
+                url, referer = res
+                self.play_in_window(url, referer, anime, ep, lang,
+                                    start_ms=start_ms)
+                return
+            if not refreshed and self._try_refresh_catalog(ep):
+                refreshed = True
                 continue
-            url, referer = res
-            self.play_in_window(url, referer, anime, ep, lang,
-                                start_ms=start_ms)
+            nota = ("\n\nSe actualizó el catálogo automáticamente y se "
+                    "volvió a intentar." if refreshed else "")
+            if not players:
+                self.alert("No hay servidores para ese idioma." + nota,
+                           title="Reproducir")
+            else:
+                self.alert("No se pudo reproducir en ningún servidor:\n\n" +
+                           "\n".join(errors[:5]) +
+                           ("\n…" if len(errors) > 5 else "") + nota,
+                           title="Reproducir")
             return
-        self.alert("No se pudo reproducir en ningún servidor:\n\n" +
-                   "\n".join(errors[:5]) +
-                   ("\n…" if len(errors) > 5 else ""), title="Reproducir")
 
     def draw_probe(self, ep, lang_label, srv, i, n):
         y, x, h, w = self.draw_base(None,

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Punto de entrada de AniLinux Terminal."""
 import argparse
+import hashlib
+import json
 import os
 import sqlite3
 import sys
@@ -90,6 +92,138 @@ def _download_apk(dest=None, url=None, progress=log):
         raise
 
 
+def _git_blob_sha(path):
+    """SHA-1 de blob git de un archivo (el `sha` que devuelve la API)."""
+    try:
+        h = hashlib.sha1(b"blob %d\0" % os.path.getsize(path))
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _upstream_apk_info(timeout=10):
+    """(sha, size) del APK oficial en GitHub, o None si no se pudo saber.
+
+    Solo consulta los metadatos (contents API): no descarga nada.  Así se
+    puede comprobar cada arranque si la app oficial publicó una versión
+    nueva sin gastar los ~25 MB del APK."""
+    req = urllib.request.Request(config.UPSTREAM_APK_API_URL, headers={
+        "User-Agent": config.USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    sha, size = data.get("sha"), data.get("size")
+    if not sha or not size:
+        return None
+    try:
+        return sha, int(size)
+    except (TypeError, ValueError):
+        return None
+
+
+def _record_upstream_meta(db, apk):
+    """Recuerda qué APK de upstream hay fusionado (sha/size del blob)."""
+    try:
+        if os.path.abspath(apk) != os.path.abspath(config.CACHED_APK_PATH):
+            return
+        sha = _git_blob_sha(apk)
+        if sha:
+            db.set_meta("upstream_apk_sha", sha)
+            db.set_meta("upstream_apk_size", str(os.path.getsize(apk)))
+    except OSError:
+        pass
+
+
+def _maybe_update_catalog(db, force=False, progress=log, info=None,
+                          download=None):
+    """Actualiza el catálogo desde el APK oficial si GitHub trae otro nuevo.
+
+    Devuelve ``(estado, detalle)`` con estado en ``updated``, ``current``,
+    ``skipped``, ``failed``, ``unavailable``.  Nunca borra datos del
+    usuario: la fusión conserva listas, favoritos, progreso y descargas.
+    Sin ``force`` solo actúa cada ``CATALOG_UPDATE_INTERVAL`` y si el
+    ajuste ``auto_update_catalog`` está activo.  La variable
+    ``ANILINUX_NO_CATALOG_UPDATE=1`` lo desactiva todo (también el
+    refresco forzado al reproducir)."""
+
+    def _off():
+        return os.environ.get(
+            "ANILINUX_NO_CATALOG_UPDATE", "").strip().lower() in (
+            "1", "true", "yes", "on")
+
+    if _off():
+        return "skipped", "desactivado (ANILINUX_NO_CATALOG_UPDATE)"
+    if not force:
+        if not config.load_settings().get("auto_update_catalog", True):
+            return "skipped", "desactivado en los ajustes"
+        try:
+            last = int(db.get_meta("last_catalog_check") or 0)
+        except (TypeError, ValueError):
+            last = 0
+        if time.time() - last < config.CATALOG_UPDATE_INTERVAL:
+            return "skipped", "aún no toca comprobar"
+    # Intento realizado: se marca la hora también si falla, para no
+    # martillear GitHub en cada arranque.  El refresco forzado (force)
+    # ignora este intervalo.
+    try:
+        db.set_meta("last_catalog_check", str(int(time.time())))
+    except Exception:
+        pass
+    if info is None:
+        info = _upstream_apk_info()
+    if not info:
+        return "unavailable", ("no se pudo contactar con GitHub (" +
+                               config.UPSTREAM_REPO + ")")
+    sha, size = info
+    if db.get_meta("upstream_apk_sha") == sha:
+        return "current", sha[:7]
+    dest_new = config.CACHED_APK_PATH + ".new"
+    dl = download or _download_apk
+    try:
+        dl(dest=dest_new, progress=progress)
+    except (urllib.error.URLError, OSError, ValueError,
+            zipfile.BadZipFile) as exc:
+        try:
+            os.remove(dest_new)
+        except OSError:
+            pass
+        return "failed", "no se pudo descargar el APK: %s" % exc
+    # Verificar que lo descargado es exactamente lo anunciado antes de
+    # sustituir el APK anterior y fusionarlo.
+    try:
+        got_size = os.path.getsize(dest_new)
+    except OSError:
+        got_size = 0
+    if _git_blob_sha(dest_new) != sha or (size and got_size != int(size)) \
+            or not _apk_signature(dest_new):
+        try:
+            os.remove(dest_new)
+        except OSError:
+            pass
+        return "failed", ("la descarga no coincide con la versión "
+                          "anunciada; se conserva la anterior")
+    os.replace(dest_new, config.CACHED_APK_PATH)
+    try:
+        players, animes, total = _merge_apk(db, config.CACHED_APK_PATH)
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile,
+            sqlite3.DatabaseError) as exc:
+        return "failed", "no se pudo fusionar el APK nuevo: %s" % exc
+    return "updated", ("%d animes, %d players (%d nuevos)"
+                       % (animes, total, players))
+
+
 def _import_apk(db, apk):
     """Importa el catálogo inicial y recuerda la firma del APK.
 
@@ -105,6 +239,7 @@ def _import_apk(db, apk):
         db._repair_embeds()
         db.con.commit()
     db.set_meta("apk_sig", _apk_signature(apk))
+    _record_upstream_meta(db, apk)
     return n
 
 
@@ -128,6 +263,7 @@ def _merge_apk(db, apk):
     """Fusiona un APK nuevo sin tocar listas, progreso ni descargas."""
     players, animes, total = db.import_from_apk_merge(apk)
     db.set_meta("apk_sig", _apk_signature(apk))
+    _record_upstream_meta(db, apk)
     db._repair_embeds()
     db.con.commit()
     return players, animes, total
@@ -148,6 +284,11 @@ def main(argv=None):
                              "desde el APK oficial (conserva listas y progreso)")
     parser.add_argument("--no-download", action="store_true",
                         help="no descargar el APK oficial si no hay catálogo")
+    parser.add_argument("--update-catalog", action="store_true",
+                        help="comprobar ahora si el APK oficial de GitHub "
+                             "es más nuevo y fusionar el catálogo")
+    parser.add_argument("--no-catalog-update", action="store_true",
+                        help="no comprobar el APK oficial en este arranque")
     parser.add_argument("--no-sync", action="store_true",
                         help="no sincronizar incrementalmente al arrancar")
     parser.add_argument("--sync-lists", action="store_true",
@@ -184,7 +325,7 @@ def main(argv=None):
 
     db = Catalog(config.DB_PATH)
     try:
-        force_update = args.update or args.bootstrap
+        force_update = args.update or args.bootstrap or args.update_catalog
         apk = args.apk or config.find_apk()
         catalog_ready = db.count_animes() > 0
 
@@ -234,37 +375,41 @@ def main(argv=None):
                     "pasa --apk RUTA.")
                 return 1
 
-        # --- actualización forzada: descarga el APK más reciente --------
-        if catalog_ready and force_update and not args.no_download:
-            log("[catálogo] Buscando la versión más reciente del APK "
-                "oficial…")
-            try:
-                apk = _download_apk(progress=log)
-            except (urllib.error.URLError, OSError, ValueError,
-                    zipfile.BadZipFile) as exc:
-                log(f"[catálogo] No se pudo descargar el APK: {exc}")
-                log("            Se conserva el catálogo actual.")
+        # --- APK explícito (--apk): fusión si trae otro catálogo ---------
+        if catalog_ready and args.apk:
+            sig = _apk_signature(args.apk)
+            if sig and sig != db.get_meta("apk_sig"):
+                log(f"[catálogo] Fusionando catálogo del APK: {args.apk}")
+                try:
+                    players, animes, total = _merge_apk(db, args.apk)
+                    log(f"[catálogo] Fusión aplicada: {animes} animes, "
+                        f"{total} players ({players} nuevos).")
+                except (OSError, ValueError, KeyError, zipfile.BadZipFile,
+                        sqlite3.DatabaseError) as exc:
+                    log(f"[catálogo] No se pudo fusionar el APK: {exc}")
 
-        # --- fusión no destructiva si el APK trae otro catálogo ---------
-        if catalog_ready:
-            merge_apk = args.apk
-            if not merge_apk and os.path.isfile(config.CACHED_APK_PATH):
-                merge_apk = config.CACHED_APK_PATH
-            if not merge_apk and force_update and apk and os.path.isfile(apk):
-                merge_apk = apk
-            if merge_apk:
-                sig = _apk_signature(merge_apk)
-                if sig and sig != db.get_meta("apk_sig"):
-                    log(f"[catálogo] Fusionando catálogo del APK: {merge_apk}")
-                    try:
-                        players, animes, total = _merge_apk(db, merge_apk)
-                        log(f"[catálogo] Fusión aplicada: {animes} animes, "
-                            f"{total} players ({players} nuevos).")
-                    except (OSError, ValueError, KeyError, zipfile.BadZipFile,
-                            sqlite3.DatabaseError) as exc:
-                        log(f"[catálogo] No se pudo fusionar el APK: {exc}")
-                elif force_update:
-                    log("[catálogo] El catálogo ya está al día.")
+        # --- actualización automática desde el GitHub upstream ----------
+        # Si la app oficial publicó un APK nuevo, se descarga y fusiona
+        # (conserva listas/progreso).  En modo normal solo cada
+        # CATALOG_UPDATE_INTERVAL; con --update/--bootstrap/
+        # --update-catalog se comprueba siempre.  Un fallo de red o una
+        # descarga que no coincida con lo anunciado conserva intactos el
+        # APK anterior y el catálogo local.
+        if catalog_ready and not args.apk and not args.no_catalog_update \
+                and not args.no_download:
+            if force_update:
+                log("[catálogo] Buscando la versión más reciente del APK "
+                    "oficial…")
+            status, detail = _maybe_update_catalog(
+                db, force=force_update, progress=log)
+            if status == "updated":
+                log(f"[catálogo] Actualizado desde GitHub: {detail}")
+            elif status == "current" and force_update:
+                log("[catálogo] El catálogo ya está al día.")
+            elif status in ("failed", "unavailable") and \
+                    (force_update or status == "failed"):
+                log(f"[catálogo] No se pudo actualizar: {detail}")
+                log("            Se conserva el catálogo actual.")
 
         if not args.no_sync:
             try:
@@ -299,6 +444,21 @@ def main(argv=None):
                 log(f"[cuenta] Aviso: no se pudo sincronizar ({exc})")
 
         app = App(api_ref, db, session, settings)
+
+        # Si al reproducir un episodio no hay servidores (o todos fallan),
+        # la TUI pide un refresco: descarga el APK upstream si es nuevo,
+        # lo fusiona y sincroniza el API, y luego reintenta una vez.
+        def _refresh_catalog():
+            status, _detail = _maybe_update_catalog(
+                db, force=True, progress=lambda _msg: None)
+            if status in ("updated", "current"):
+                try:
+                    db.incremental_sync(api_ref)
+                except Exception:
+                    pass
+            return status
+
+        app.set_catalog_refresher(_refresh_catalog)
         app.run()
         return 0
     finally:

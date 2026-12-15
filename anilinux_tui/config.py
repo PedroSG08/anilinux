@@ -43,6 +43,18 @@ OFFICIAL_APK_URL = (
 )
 CACHED_APK_PATH = os.path.join(DATA_DIR, "app-release.apk")
 
+# --- Actualización automática del catálogo desde el repo upstream -------
+# Cuando la app oficial publica un APK nuevo en GitHub, aquí se detecta
+# (sha de blob git + tamaño, sin descargar los ~25 MB) y se descarga y
+# fusiona solo si cambió.  Intervalo entre comprobaciones: 6 horas.
+UPSTREAM_REPO = "animelhd/kawaii-animes"
+UPSTREAM_APK_NAME = "app-release.apk"
+UPSTREAM_APK_API_URL = (
+    "https://api.github.com/repos/%s/contents/%s?ref=main"
+    % (UPSTREAM_REPO, UPSTREAM_APK_NAME)
+)
+CATALOG_UPDATE_INTERVAL = 6 * 3600
+
 CANDIDATE_APKS = [
     CACHED_APK_PATH,
     _home("Descargas", "app-release.apk"),
@@ -89,6 +101,7 @@ DEFAULT_SETTINGS = {
     "incremental_sync": True,  # sincronizar catálogo al arrancar
     "last_language": "0",      # idioma preferido para reproducir
     "auto_update": True,       # actualizar el programa desde origin/main
+    "auto_update_catalog": True,  # APK nuevo en GitHub → fusionar catálogo
     "auto_sync_lists": True,   # sincronizar cuenta y listas al arrancar
 }
 

@@ -128,12 +128,43 @@ anilinux --sync-lists       # sincronizar ya la cuenta y las listas
 anilinux --no-sync-lists    # no sincronizar cuenta/listas en este arranque
 anilinux --self-update      # comprobar ya si hay versión nueva del programa
 anilinux --no-self-update   # no comprobar versiones en este arranque
+anilinux --update-catalog   # comprobar ya si el APK oficial es más nuevo
+anilinux --no-catalog-update # no comprobar el APK oficial en este arranque
 ```
 
 `--update` (o `--bootstrap`) descarga la última versión del APK oficial y
 fusiona su catálogo **sin borrar** tus listas, progreso ni descargas.  Si la
 descarga falla, conserva el catálogo que ya tenías.  El APK queda guardado en
 `~/.local/share/anilinux-terminal/app-release.apk` para no volver a bajarlo.
+
+## Actualización automática del catálogo desde GitHub
+
+Cuando la app oficial publica un APK nuevo en
+[animelhd/kawaii-animes](https://github.com/animelhd/kawaii-animes), AniLinux
+Terminal se actualiza solo, sin tener que recordar `--update`:
+
+* Al arrancar (como máximo cada 6 horas) se consulta la API de GitHub por el
+  `app-release.apk` actual.  Eso solo baja unos KB de metadatos: si el SHA no
+  cambió, no se descarga nada.
+* Si hay una versión nueva, se descargan los ~25 MB a un archivo temporal, se
+  verifica que coinciden el tamaño y el SHA anunciados, y solo entonces se
+  sustituye el APK cacheado y se fusiona el catálogo **sin tocar** listas,
+  favoritos, progreso ni descargas.  Si algo falla, se conserva lo anterior.
+* Y si al reproducir un episodio no hay servidores (o todos fallan), la TUI
+  fuerza esa misma comprobación en el acto —descarga/fusión si hay APK nuevo
+  más sincronización del API— y reintenta el episodio una vez.
+* `--update-catalog` fuerza la comprobación al arrancar.  Para desactivarla:
+  añade `"auto_update_catalog": false` a
+  `~/.config/anilinux-terminal/settings.json`, usa `--no-catalog-update` o
+  define `ANILINUX_NO_CATALOG_UPDATE=1` (esto último también desactiva el
+  refresco automático al reproducir).
+
+Nota sobre los enlaces `kp2:`: el APK trae los enlaces de servidor ofuscados
+por la librería nativa de la app oficial.  Los IDs planos reproducibles de
+Delta/Épsilon llegan con la sincronización del API; mientras un episodio muy
+nuevo solo exista en el APK (aún no en el API), puede aparecer en el catálogo
+pero todavía no tener un servidor abrible, y la TUI lo dirá claramente en vez
+de inventar un enlace.
 
 ## Actualización automática del programa
 
@@ -152,9 +183,10 @@ AniLinux Terminal se actualiza solo desde `origin/main`:
   `ANILINUX_NO_SELF_UPDATE=1`. Los archivos `.pyc`/`__pycache__` se ignoran al
   comprobar cambios locales.
 
-Así, cuando sale una versión nueva del APK, basta con ejecutar
-`anilinux --update`: se fusiona el catálogo y el programa se actualiza a la
-vez, sin tocar listas, favoritos, progreso ni descargas.
+Junto con la sección anterior, cuando sale una versión nueva del APK el
+catálogo se fusiona solo al arrancar (o con `anilinux --update`, que también
+fuerza la comprobación de código), sin tocar listas, favoritos, progreso ni
+descargas.
 
 ## Sincronización automática de cuenta y listas
 

@@ -313,13 +313,15 @@ _HOST_MAP = (
 # Dominios señuelo que la v4 API entrega en `em` y que NO existen en DNS
 # público (verificados el 2026-11-02): el verdadero de cada servidor es el
 # canónico de abajo (todos ellos vivos y respondiendo).
+# luluvdoo.com se incluye porque dejó de resolver en DNS (2026-12-15);
+# su página sigue viva en lulustream.com (redirige a luplaylu.com).
 _POISON_HOSTS = ("byseragci.com", "biseraguci.com", "luluvdoq.com",
-                 "masukestn.com", "disabled.invalid")
+                 "masukestn.com", "disabled.invalid", "luluvdoo.com")
 
 # Servidor (por nombre) → dominio real de la página de reproducción.
 CANONICAL_EMBEDS = {
     "delta": "https://byseraguci.com/",
-    "epsilon": "https://luluvdoo.com/",
+    "epsilon": "https://lulustream.com/",
     "alpha": "https://masukestin.com/",      # sin extractor (fallo amable)
     "gamma": "https://johnfullwonder.com/",  # íd.
 }
@@ -342,49 +344,6 @@ def canonical_embed(server_name, embed):
     return embed if usable and (embed or "").strip() else ""
 
 
-def _decode_kp2_link(link):
-    """Intenta decodificar un enlace kp2: usando el algoritmo nativo V29.
-
-    Retorna el link decodificado si tiene éxito, o None si no puede decodificarse.
-    El decoder extrae los 12 caracteres del payload y los aplica un 
-    permutationo simple para obtener el ID del catálogo en formato compatible.
-    """
-    try:
-        # Extraer payload después de "kp2:"
-        payload = link[4:]  # remover "kp2:"
-        if not payload:
-            return None
-        
-        n = len(payload)
-        if n != 15:
-            return None
-        
-        a = (n - 3) // 2  # = 6
-        
-        # Extraer los 12 caracteres de datos (posiciones 1-6 y 8-13, saltándose el separador en posición 7)
-        # y la byte de HMAC en posiciones 0 y 14
-        available_positions = [1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13]
-        
-        # Aplicar permutación simple (basada en el análisis de pares conocidos kp2→ID viejo)
-        # La permutación mapea posiciones del payload de 12 chars a el ID viejo formato
-        # Permución encontrada por análisis de pares kp2→ID viejo confirmados
-        simple_perm = [2, 7, 1, 3, 6, 11, 10, 5, 9, 4, 8, 0]
-        
-        # Construir el string de 12 chars desde las posiciones disponibles
-        combined = ''.join([payload[available_positions[i]] for i in range(12)])
-        
-        # Aplicar permutationo simple
-        result = ''.join([combined[simple_perm[i]] for i in range(12)])
-        
-        # Verificar que el resultado tenga formato de ID viejo (12 chars alfanuméricos)
-        if len(result) == 12 and result.isalnum():
-            return result
-        
-        return None
-    except Exception:
-        return None
-
-
 def resolve(player):
     """Resuelva un player del catálogo → (url_m3u8, referer).
 
@@ -395,14 +354,17 @@ def resolve(player):
     if not link:
         raise ResolveError("el servidor no entregó enlace")
     
-    # Intentar decodificar enlaces kp2:
+    # Los enlaces kp2: son tokens ofuscados por la librería nativa de la
+    # app oficial (libprotection.so): baraja los 12 caracteres del ID con
+    # una permutación distinta por token.  No hay decodificador puro
+    # verificado (el intento anterior fallaba en 107543 de 107544 pares
+    # conocidos), así que se falla con un error claro en vez de inventar
+    # un ID falso.  Los IDs planos de Delta/Épsilon llegan por la
+    # sincronización del API cuando el servidor los publica.
     if link.startswith("kp2:"):
-        decoded = _decode_kp2_link(link)
-        if decoded:
-            link = decoded
-        else:
-            raise ResolveError("el servidor publicó un token nuevo (kp2) que "
-                               "esta versión aún no reproduce")
+        raise ResolveError("este enlace viene en formato kp2 (ofuscado) y "
+                           "todavía no se puede reproducir; prueba otro "
+                           "servidor del episodio")
     
     embed = canonical_embed(player.get("server_name"), player.get("embed"))
     page = embed_page_url(embed, link)
