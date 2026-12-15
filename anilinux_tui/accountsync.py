@@ -11,9 +11,6 @@ import time
 
 from .api import ApiError, parse_lists, parse_user
 
-_LIST_KEYS = ("f", "favorites", "w", "watching", "wl", "watchLater",
-              "v", "views", "pr", "p", "progress")
-
 # clave del API, tabla local y operación para volver a subir una alta local
 _LIST_TABLES = (
     ("favorites", "UserFavorite", "add_favorite"),
@@ -31,15 +28,32 @@ _OP_TABLE = {
 _SIMPLE_OPS = frozenset(_OP_TABLE)
 
 
-def _valid_lists_payload(payload):
-    """Solo se acepta una respuesta que parezca contener listas reales.
+def _norm_ts(s):
+    """Normaliza una marca temporal para comparar como texto.
 
-    ``merge_server_lists`` reemplaza las tablas del usuario: una respuesta
-    vacía no debe borrar las listas locales.
-    """
+    El servidor puede mandar '2026-12-01T18:44:39.000Z' y en local se
+    guarda '2026-12-01 18:44:39'; sin normalizar, la comparación
+    lexicográfica se equivoca el mismo día (espacio < 'T')."""
+    s = (s or "").replace("T", " ").strip()
+    if s.endswith("Z"):
+        s = s[:-1]
+    return s[:19] if len(s) > 19 else s
+
+
+_LIST_GROUPS = (("f", "favorites"), ("w", "watching"),
+                ("wl", "watchLater"), ("v", "views"),
+                ("pr", "p", "progress"))
+
+
+def _valid_lists_payload(payload):
+    """Solo se acepta una respuesta con las cinco colecciones presentes.
+
+    ``merge_server_lists`` reemplaza las tablas del usuario: una
+    respuesta vacía o parcial no debe borrar listas locales enteras.
+    Se exige al menos una clave por grupo (corta o larga)."""
     if not isinstance(payload, dict) or payload.get("s") is False:
         return False
-    return any(k in payload for k in _LIST_KEYS)
+    return all(any(k in payload for k in group) for group in _LIST_GROUPS)
 
 
 def _replay(api, db, session, deadline=None):
@@ -56,7 +70,10 @@ def _replay(api, db, session, deadline=None):
         op = row["op"]
         try:
             if op in _SIMPLE_OPS:
-                getattr(api, op)(session.token, row["anime_id"])
+                # Con el timestamp original: una op offline antigua no
+                # debe presentarse como si fuera de ahora.
+                getattr(api, op)(session.token, row["anime_id"],
+                                 row["updated_at"] or None)
             elif op == "progress":
                 api.update_progress(
                     session.token, row["episode_id"], row["anime_id"],
@@ -85,56 +102,90 @@ def _restore_local(db, session, lists, local_lists, local_progress,
     usando las copias tomadas antes de la fusión.
     """
     uid = session.user_id
-    adds, removes = {}, {}
-    for row in pending:
+    # Intención final por (tabla, anime): la op pendiente de mayor id
+    # manda (un add seguido de un remove no debe resucitar el alta).
+    intent = {}
+    for row in pending:                       # pending_sync va por id
         table = row["table_name"] or _OP_TABLE.get(row["op"], "")
         if not table:
             continue
         if row["op"].startswith("add_"):
-            adds.setdefault(table, set()).add(row["anime_id"])
+            intent[(table, row["anime_id"])] = "add"
         elif row["op"].startswith("remove_"):
-            removes.setdefault(table, set()).add(row["anime_id"])
+            intent[(table, row["anime_id"])] = "remove"
+    adds = {t: {a for (tt, a), v in intent.items() if tt == t and v == "add"}
+            for t in _OP_TABLE.values()}
+    removes = {t: {a for (tt, a), v in intent.items()
+                   if tt == t and v == "remove"} for t in _OP_TABLE.values()}
     pending_progress = {r["episode_id"] for r in pending
                         if r["op"] == "progress"}
     sent_adds = {(r["table_name"] or _OP_TABLE.get(r["op"], ""), r["anime_id"])
                  for r in sent if r["op"].startswith("add_")}
+    sent_removes = {((r["table_name"] or _OP_TABLE.get(r["op"], "")),
+                     r["anime_id"])
+                    for r in sent if r["op"].startswith("remove_")}
     sent_progress = {r["episode_id"] for r in sent if r["op"] == "progress"}
+    sent_del_progress = {r["anime_id"] for r in sent
+                         if r["op"] == "delete_progress"}
+    remove_op_of = {table: op for op, table in _OP_TABLE.items()
+                    if op.startswith("remove_")}
 
-    for key, table, add_op in _LIST_TABLES:
-        server_ids = {it["id"] for it in lists[key]}
-        # Un borrado local pendiente no debe ser resurrectado por el servidor.
-        for aid in removes.get(table, ()):
-            db.remove_list(table, uid, aid)
-        # Un alta local pendiente se conserva aunque el servidor no la traiga.
-        for aid, ua in local_lists.get(table, {}).items():
-            if aid in server_ids or aid in removes.get(table, ()):
+    # Toda la restauración en una transacción (sin commits por fila).
+    try:
+        for key, table, add_op in _LIST_TABLES:
+            server_ids = {it["id"] for it in lists[key]}
+            # Borrados pendientes (o ya enviados este ciclo) no deben ser
+            # resucitados por una respuesta de listas aún obsoleta.
+            for aid in removes.get(table, ()):
+                db.remove_list(table, uid, aid, _commit=False)
+            for tname, aid in sent_removes:
+                if tname != table:
+                    continue
+                db.remove_list(table, uid, aid, _commit=False)
+                if session.token:
+                    db.queue_sync(remove_op_of[table], uid,
+                                  table_name=table, anime_id=aid,
+                                  _commit=False)
+            # Un alta local pendiente se conserva aunque el servidor no la traiga.
+            for aid, ua in local_lists.get(table, {}).items():
+                if aid in server_ids or aid in removes.get(table, ()):
+                    continue
+                db.add_list(table, uid, aid, updated_at=ua, _commit=False)
+                if (session.token and aid not in adds.get(table, ()) and
+                        (table, aid) not in sent_adds):
+                    db.queue_sync(add_op, uid, table_name=table, anime_id=aid,
+                                  updated_at=ua, _commit=False)
+
+        server_progress = {it["eid"]: it for it in lists["progress"] if it["eid"]}
+        for eid, row in local_progress.items():
+            if row["anime_id"] in sent_del_progress:
+                # delete_progress ya enviado: no restaurar ese anime.
+                if session.token:
+                    db.queue_sync("delete_progress", uid,
+                                  anime_id=row["anime_id"], _commit=False)
                 continue
-            db.add_list(table, uid, aid, updated_at=ua)
-            if (session.token and aid not in adds.get(table, ()) and
-                    (table, aid) not in sent_adds):
-                db.queue_sync(add_op, uid, table_name=table, anime_id=aid,
-                              updated_at=ua)
-
-    server_progress = {it["eid"]: it for it in lists["progress"] if it["eid"]}
-    for eid, row in local_progress.items():
-        srv = server_progress.get(eid)
-        newer = (not srv or
-                 (row.get("updated_at") or "") > (srv.get("ua") or ""))
-        if not newer and eid not in pending_progress:
-            continue
-        db.put_progress(uid, eid, row["anime_id"], row["episode_number"],
-                        row["position_ms"], row["duration_ms"],
-                        bool(row["completed"]),
-                        updated_at=row["updated_at"])
-        if (session.token and eid not in pending_progress and
-                eid not in sent_progress):
-            db.queue_sync("progress", uid, episode_id=eid,
-                          anime_id=row["anime_id"],
-                          episode_number=row["episode_number"],
-                          position_ms=row["position_ms"],
-                          duration_ms=row["duration_ms"],
-                          completed=bool(row["completed"]),
-                          updated_at=row["updated_at"])
+            srv = server_progress.get(eid)
+            newer = (not srv or
+                     _norm_ts(row.get("updated_at")) > _norm_ts(srv.get("ua")))
+            if not newer and eid not in pending_progress:
+                continue
+            db.put_progress(uid, eid, row["anime_id"], row["episode_number"],
+                            row["position_ms"], row["duration_ms"],
+                            bool(row["completed"]),
+                            updated_at=row["updated_at"], _commit=False)
+            if (session.token and eid not in pending_progress and
+                    eid not in sent_progress):
+                db.queue_sync("progress", uid, episode_id=eid,
+                              anime_id=row["anime_id"],
+                              episode_number=row["episode_number"],
+                              position_ms=row["position_ms"],
+                              duration_ms=row["duration_ms"],
+                              completed=bool(row["completed"]),
+                              updated_at=row["updated_at"], _commit=False)
+        db.con.commit()
+    except Exception:
+        db.con.rollback()
+        raise
 
 
 def sync(api, db, session, deadline=None):

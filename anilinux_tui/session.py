@@ -20,7 +20,10 @@ class Session:
     @property
     def user_id(self):
         if self.is_logged and self.user:
-            return int(self.user.get("id") or 0)
+            try:
+                return int(self.user.get("id") or 0)
+            except (TypeError, ValueError):
+                return 0
         return 0
 
     @property
@@ -44,12 +47,24 @@ class Session:
     def save(self):
         config.ensure_dirs()
         payload = {"token": self.token, "user": self.user or {}}
-        with open(config.SESSION_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=1)
+        # Escritura atómica: temporal con 0600 en el mismo directorio,
+        # fsync y replace.  El token nunca queda legible ni el archivo a
+        # medias si el proceso muere escribiendo.
+        directory = os.path.dirname(config.SESSION_PATH) or "."
+        tmp = os.path.join(directory, ".session-%d.tmp" % os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.chmod(config.SESSION_PATH, 0o600)
-        except OSError:
-            pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, config.SESSION_PATH)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
 
     def clear(self):
         self.token = None

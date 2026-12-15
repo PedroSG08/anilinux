@@ -24,6 +24,7 @@ import json
 import re
 import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .aesgcm import gcm_decrypt
@@ -49,6 +50,19 @@ def origin_of(url):
     if not m:
         return ""
     return m.group(1).lower() + "://" + m.group(2).lower()
+
+
+def _hostname(url):
+    """Hostname real de una URL (sin userinfo/puerto), en minusculas."""
+    try:
+        return (urllib.parse.urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _host_is(host, domain):
+    """True si host es exactamente el dominio o un subdominio suyo."""
+    return host == domain or host.endswith("." + domain)
 
 
 def embed_page_url(server_embed, link):
@@ -90,6 +104,15 @@ _RE_PACKED = re.compile(
     r"'((?:\\.|[^'\\])+)'\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*"
     r"'((?:\\.|[^'\\])+)'\s*\.split",
     re.S)
+_RE_PACKED_DQ = re.compile(
+    r'eval\(function\(p,a,c,k,e,[dj]?\)\{.*?\}\(\s*'
+    r'"((?:\\.|[^"\\])+)"\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*'
+    r'"((?:\\.|[^"\\])+)"\s*\.split',
+    re.S)
+
+
+def _is_packed(text):
+    return bool(_RE_PACKED.search(text) or _RE_PACKED_DQ.search(text))
 
 _JS_ESCAPES = {"\\": "\\", "'": "'", '"': '"', "/": "/", "n": "\n",
                "r": "\r", "t": "\t", "b": "\b", "f": "\f"}
@@ -137,7 +160,7 @@ def _js_radix(n, base):
 
 
 def _js_unpack(body):
-    m = _RE_PACKED.search(body)
+    m = _RE_PACKED.search(body) or _RE_PACKED_DQ.search(body)
     if not m:
         return None
     payload = _js_unescape(m.group(1))
@@ -164,17 +187,19 @@ _DEAD_HINTS = ("file is no longer", "file not found", "no such file",
 
 
 def _find_m3u8(text):
-    m = _RE_FILE_ANYQ.search(text)
-    if m:
-        u = m.group(1).strip()
-        if "m3u8" in u:
-            return u
+    # Primero la URL directa y validada; el patrón genérico (que acepta
+    # cualquier cosa con m3u8) queda como último recurso acotado.
     m = _RE_FILE_DIRECT.search(text)
     if m:
         return m.group(1)
     m = _RE_SRC_ANY.search(text)
     if m:
         return m.group(1)
+    m = _RE_FILE_ANYQ.search(text)
+    if m:
+        u = m.group(1).strip()
+        if "m3u8" in u and u.startswith("http"):
+            return u
     return None
 
 
@@ -196,7 +221,7 @@ def resolve_lulu(page_url):
         t = sb.group(1).strip()
         if not t:
             continue
-        if _RE_PACKED.search(t) or t.startswith("eval"):
+        if _is_packed(t) or t.startswith("eval"):
             try:
                 unpacked = _js_unpack(t)
             except Exception:
@@ -232,7 +257,8 @@ def resolve_byse(page_url):
     origin = origin_of(page_url)
     if not origin:
         raise ResolveError("URL de página inválida")
-    video_id = page_url.rstrip("/").rsplit("/", 1)[-1]
+    # Solo el último segmento del path (sin query/fragmento pegados)
+    video_id = urllib.parse.urlparse(page_url).path.rstrip("/").rsplit("/", 1)[-1]
     headers = {
         "User-Agent": IOS_UA,
         "Accept": ACCEPT_JSON,
@@ -245,7 +271,8 @@ def resolve_byse(page_url):
         "Cache-Control": "no-cache",
         "Pragma": "no-cache",
     }
-    body = _http(origin + "/api/videos/" + video_id, headers)
+    body = _http(origin + "/api/videos/" +
+                 urllib.parse.quote(video_id, safe=""), headers)
     try:
         data = json.loads(body)
     except ValueError:
@@ -263,8 +290,11 @@ def resolve_byse(page_url):
 
     def _key_from(sel):
         key = b""
-        for s in sel:
-            key += _b64u(s)
+        try:
+            for s in sel:
+                key += _b64u(s)
+        except Exception:
+            return None   # parte no textual / base64 invalido: candidata inutil
         return key if len(key) in (16, 24, 32) else None
 
     # rotación por versión (yl2): parts[ver-1] + parts[30-ver]; fuera de rango
@@ -305,7 +335,8 @@ def resolve_byse(page_url):
 
 # --------------------------------------------------------------- despacho -- #
 _HOST_MAP = (
-    (("luluvdoo.com", "lulustream.com", "luluvdo.com", "lulu.st"),
+    (("luluvdoo.com", "lulustream.com", "luplaylu.com", "luluvdo.com",
+      "lulu.st"),
      resolve_lulu, "Epsilon"),
     (("byseraguci.com",), resolve_byse, "Delta"),
 )
@@ -333,8 +364,8 @@ def canonical_embed(server_name, embed):
     Si `embed` apunta a un dominio señuelo (o no es una URL útil) y el
     nombre del servidor es conocido, se sustituye por el canónico.  Para
     servidores desconocidos se respeta el embed solo si es una URL."""
-    host = origin_of(embed or "").lower()
-    usable = bool(host) and not any(h in host for h in _POISON_HOSTS)
+    host = _hostname(embed or "")
+    usable = bool(host) and not any(_host_is(host, h) for h in _POISON_HOSTS)
     key = (server_name or "").strip().lower()
     if key in CANONICAL_EMBEDS:
         if not usable:
@@ -368,9 +399,11 @@ def resolve(player):
     
     embed = canonical_embed(player.get("server_name"), player.get("embed"))
     page = embed_page_url(embed, link)
-    host = origin_of(page).lower()
+    host = _hostname(page)
     for domains, fn, _label in _HOST_MAP:
-        if any(d in host for d in domains):
+        # Igualdad exacta/subdominio: nada de substring sobre el origen
+        # (userinfo "byseraguci.com@evil.com" clasificaria como Byse).
+        if any(_host_is(host, d) for d in domains):
             return fn(page)
     raise ResolveError("servidor sin soporte de reproducción (" +
                        (host or "host desconocido") + ")")

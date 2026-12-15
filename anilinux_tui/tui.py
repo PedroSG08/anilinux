@@ -8,9 +8,11 @@ import os
 import re
 import select
 import shutil
+import signal
 import sys
 import termios
 import textwrap
+import time
 import tty
 
 # ---------------------------------------------------------------------- #
@@ -39,7 +41,10 @@ class C:
 
     @staticmethod
     def visible_len(s):
-        return len(C.strip(s))
+        # Ancho en celdas (los caracteres anchos CJK/emoji cuentan 2),
+        # igual que visible_len() del módulo, para que fit()/pad() y las
+        # zonas de clic usen la misma medida.
+        return sum(_char_width(ch) for ch in C.strip(s))
 
 
 # ---------------------------------------------------------------------- #
@@ -56,7 +61,10 @@ class Screen:
         self.size = self.poll_size()
 
     def leave(self):
-        sys.stdout.write("\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l")
+        # Apagar también los modos de ratón por si se sale a mitad de la
+        # reproducción (el finally de _run_mpv no siempre llega).
+        sys.stdout.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l"
+                         "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
 
     def poll_size(self):
@@ -77,10 +85,6 @@ class Screen:
 
     def move(self, y, x):
         self.write(f"\x1b[{y + 1};{x + 1}H")
-
-    def fill(self, y, x, w, bg):
-        self.write(f"\x1b[{y + 1};{x + 1}H\x1b[{bg}{'' if bg else ''}")
-        self.write(" " * w + C.RESET)
 
 
 # ---------------------------------------------------------------------- #
@@ -225,6 +229,9 @@ def read_key(fd=0):
             _flush_out()
             chunk = os.read(fd, 1)
             if not chunk:
+                # stdin cerrado: no devolver "eof" en bucle cerrado (los
+                # menus que lo ignoran quemarian CPU redibujando).
+                time.sleep(0.05)
                 return "eof"
             _KEYBUF = chunk
         data = _KEYBUF
@@ -255,16 +262,31 @@ def read_key(fd=0):
             data += _poll_read(fd, 0.04)
             _KEYBUF = data
         m = _CSI_TRY.match(_KEYBUF)
-        if not m:
-            if data[:2] == b"\x1b[":
-                # CSI incompleto: esperar del resto
-                data += _poll_read(fd, 0.05)
+        if not m and data[:2] == b"\x1b[":
+            # CSI partido en varias lecturas (latencia de pty/red): seguir
+            # esperando el byte final un rato antes de rendirse.  Un ESC
+            # a secas no entra aqui (no lleva '['), asi que Esc no se retrasa.
+            deadline = time.time() + 0.35
+            while not m and time.time() < deadline:
+                more = _poll_read(fd, 0.05)
+                if not more:
+                    continue
+                data += more
                 _KEYBUF = data
                 m = _CSI_TRY.match(_KEYBUF)
-                if not m:
-                    _KEYBUF = b""
-                    return "esc"
-            elif len(_KEYBUF) >= 2 and _KEYBUF[1:2] in (b"O", b"P", b"N"):
+            if not m:
+                _KEYBUF = b""
+                return "esc"
+        if not m:
+            if len(_KEYBUF) == 2 and _KEYBUF[1:2] == b"O":
+                # SS3 partido (ESC O <final>): una espera corta mas
+                more = _poll_read(fd, 0.15)
+                if more:
+                    _KEYBUF += more
+                    data = _KEYBUF
+                m = _CSI_TRY.match(_KEYBUF)
+            if not m and len(_KEYBUF) >= 2 and \
+                    _KEYBUF[1:2] in (b"O", b"P", b"N"):
                 ss = _KEYBUF[1:3]
                 _KEYBUF = _KEYBUF[3:]
                 if ss[0] == 79:  # 'O'
@@ -292,11 +314,25 @@ def read_key(fd=0):
         if final == b"F" and not params:
             return "end"
         if final == b"~":
-            n = int(params or b"0")
+            # params puede traer modificadores ("3;5" en Ctrl+Supr):
+            # solo manda el primer campo, y sin tumbar el parser.
+            first = (params or b"0").split(b";")[0].split(b"<")[0] or b"0"
+            try:
+                n = int(first)
+            except ValueError:
+                n = 0
             return {1: "home", 2: "insert", 3: "delete", 4: "end",
                     5: "pgup", 6: "pgdn"}.get(n, "??")
         if final == b"M" and not params.startswith(b"<"):
-            # ratón X10: ignorar
+            # Ratón X10: tras ESC[M vienen 3 bytes de coordenadas en
+            # crudo; consumirlos para que no se lean como teclas.
+            rem = _KEYBUF
+            while len(rem) < 3:
+                more = _poll_read(fd, 0.05)
+                if not more:
+                    break
+                rem += more
+            _KEYBUF = rem[3:] if len(rem) >= 3 else b""
             continue
         if final in (b"M", b"m") and params.startswith(b"<"):
             # ratón SGR (1006): <botón;x;y  (M=pulsar, m=soltar)
@@ -310,10 +346,6 @@ def read_key(fd=0):
                     pass
             continue
         return "??"
-
-
-def _is_partial(text):
-    return text.endswith("�")
 
 
 def raw_mode():
@@ -331,16 +363,48 @@ def raw_mode():
 
 
 def make_raw():
-    """Activa modo crudo y devuelve (callable_restore)."""
+    """Activa modo crudo y devuelve (callable_restore).
+
+    Instala handlers para SIGTERM/SIGHUP que restauran la terminal y salen
+    de la pantalla alternativa antes de morir (matar o cerrar la ventana no
+    debe dejar el terminal inutilizable).  SIGTSTP no se toca: al
+    suspender, la pantalla queda como estaba y al volver (fg) sigue igual."""
     fd = 0
     old = termios.tcgetattr(fd)
     tty.setcbreak(fd)
+    saved = {}
 
-    def restore():
+    def _restore_termios():
         try:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)
         except termios.error:
             pass
+
+    def _on_signal(signum, _frame):
+        _restore_termios()
+        try:
+            sys.stdout.write("\x1b[?1006l\x1b[?1003l\x1b[?1002l"
+                             "\x1b[0m\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+        except Exception:
+            pass
+        signal.signal(signum, signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            saved[sig] = signal.signal(sig, _on_signal)
+        except (ValueError, OSError):
+            saved[sig] = None      # sin hilo principal: nada que instalar
+
+    def restore():
+        _restore_termios()
+        for sig, prev in saved.items():
+            if prev is not None:
+                try:
+                    signal.signal(sig, prev)
+                except (ValueError, OSError):
+                    pass
 
     return restore
 

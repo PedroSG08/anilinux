@@ -2,6 +2,7 @@
 """Punto de entrada de AniLinux Terminal."""
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import sqlite3
@@ -43,11 +44,12 @@ def _apk_signature(path):
     return None
 
 
-def _download_apk(dest=None, url=None, progress=log):
+def _download_apk(dest=None, url=None, progress=log, max_bytes=None):
     """Descarga y valida el APK oficial.  Devuelve la ruta final.
 
     Escribe primero en `<dest>.part`; si la descarga o la validación fallan,
-    deja intacto el APK anterior y propaga el error.
+    deja intacto el APK anterior y propaga el error.  ``max_bytes`` acota
+    la descarga (un servidor lento no debe llenar el disco sin limite).
     """
     dest = dest or config.CACHED_APK_PATH
     url = url or config.OFFICIAL_APK_URL
@@ -70,6 +72,9 @@ def _download_apk(dest=None, url=None, progress=log):
                     break
                 out.write(chunk)
                 done += len(chunk)
+                if max_bytes and done > max_bytes:
+                    raise ValueError("descarga demasiado grande (%d bytes)"
+                                     % done)
                 if total:
                     pct = done * 100 // total
                     if pct >= reported_pct + 10 or pct >= 100:
@@ -192,9 +197,13 @@ def _maybe_update_catalog(db, force=False, progress=log, info=None,
     dest_new = config.CACHED_APK_PATH + ".new"
     dl = download or _download_apk
     try:
-        dl(dest=dest_new, progress=progress)
+        if download is not None:
+            dl(dest=dest_new, progress=progress)
+        else:
+            limit = int(size * 1.05) + (1 << 20) if size else None
+            dl(dest=dest_new, progress=progress, max_bytes=limit)
     except (urllib.error.URLError, OSError, ValueError,
-            zipfile.BadZipFile) as exc:
+            zipfile.BadZipFile, http.client.HTTPException) as exc:
         try:
             os.remove(dest_new)
         except OSError:
@@ -262,10 +271,12 @@ def _try_import(db, apk):
 def _merge_apk(db, apk):
     """Fusiona un APK nuevo sin tocar listas, progreso ni descargas."""
     players, animes, total = db.import_from_apk_merge(apk)
-    db.set_meta("apk_sig", _apk_signature(apk))
-    _record_upstream_meta(db, apk)
     db._repair_embeds()
     db.con.commit()
+    # Las metas van al final: si la reparación falla, el SHA no queda
+    # marcado como aplicado y el próximo arranque reintenta la fusión.
+    db.set_meta("apk_sig", _apk_signature(apk))
+    _record_upstream_meta(db, apk)
     return players, animes, total
 
 
@@ -311,11 +322,14 @@ def main(argv=None):
     # reinicia la TUI para que use el código nuevo.
     if not args.no_self_update:
         force = args.self_update or args.update or args.bootstrap
-        if selfupdate.should_check(force=force):
+        if selfupdate.should_check(force=force, explicit=args.self_update):
             status, detail = selfupdate.check(force=force)
             if status == "updated":
-                log(f"[programa] Actualizado {detail}; reiniciando…")
-                selfupdate.reexec()
+                # Si execv funciona no hay retorno; si lo hay, es que el
+                # reinicio falló y se sigue con el código viejo cargado.
+                if not selfupdate.reexec():
+                    log(f"[programa] Actualizado {detail}, pero no se pudo "
+                        "reiniciar solo: reinicia el programa a mano.")
             elif force and status in ("skipped", "failed", "unavailable"):
                 log(f"[programa] No se actualizó: {detail}")
 
@@ -342,10 +356,17 @@ def main(argv=None):
                     "oficial…")
                 log("            (~25 MB; solo la primera vez)")
                 try:
-                    apk = _download_apk(progress=log)
-                    catalog_ready = _try_import(db, apk)
+                    info = _upstream_apk_info()
+                    limit = (int(info[1] * 1.05) + (1 << 20)) if info else None
+                    apk = _download_apk(progress=log, max_bytes=limit)
+                    if info and _git_blob_sha(apk) != info[0]:
+                        log("[catálogo] La descarga no coincide con la "
+                            "versión anunciada en GitHub; se descarta.")
+                    else:
+                        catalog_ready = _try_import(db, apk)
                 except (urllib.error.URLError, OSError, ValueError,
-                        zipfile.BadZipFile) as exc:
+                        zipfile.BadZipFile,
+                        http.client.HTTPException) as exc:
                     log(f"[catálogo] No se pudo descargar el APK: {exc}")
 
             # Sin conexión (o con --no-download): usa un APK local.
@@ -411,14 +432,19 @@ def main(argv=None):
                 log(f"[catálogo] No se pudo actualizar: {detail}")
                 log("            Se conserva el catálogo actual.")
 
-        if not args.no_sync:
+        if not args.no_sync and settings.get("incremental_sync", True):
             try:
                 t0 = time.time()
-                applied = db.incremental_sync(api_ref)
+                # Cliente corto: sin conexión no debe bloquear el arranque
+                # decenas de segundos reintentando (la TUI usa el suyo).
+                applied = db.incremental_sync(
+                    api_mod.KawaiiApi(timeout=5, retries=1))
                 if applied or time.time() - t0 > 0.1:
                     log(f"[sync] Incremental: {applied} filas actualizadas.")
                 db.set_meta("last_sync", time.strftime("%Y-%m-%d %H:%M:%S"))
-            except api_mod.ApiError as exc:
+            except (api_mod.ApiError, OSError, sqlite3.Error,
+                    ValueError) as exc:
+                # Cualquier fallo aquí se usa el catálogo local tal cual.
                 log(f"[sync] Aviso: {exc} (se usa el catálogo local)")
 
         # --- cuenta y listas del usuario (solo si hay sesión guardada) ----
@@ -448,9 +474,21 @@ def main(argv=None):
         # Si al reproducir un episodio no hay servidores (o todos fallan),
         # la TUI pide un refresco: descarga el APK upstream si es nuevo,
         # lo fusiona y sincroniza el API, y luego reintenta una vez.
+        _refresh_fail = {"at": 0.0, "status": ""}
+
         def _refresh_catalog():
+            # Caché negativa breve: si GitHub acaba de fallar, no repetir
+            # la comprobación bloqueante en cada episodio que se intente.
+            if _refresh_fail["status"] in ("failed", "unavailable") and \
+                    time.monotonic() - _refresh_fail["at"] < 300:
+                return _refresh_fail["status"]
             status, _detail = _maybe_update_catalog(
                 db, force=True, progress=lambda _msg: None)
+            if status in ("failed", "unavailable"):
+                _refresh_fail["at"] = time.monotonic()
+                _refresh_fail["status"] = status
+            else:
+                _refresh_fail["status"] = ""
             if status in ("updated", "current"):
                 try:
                     db.incremental_sync(api_ref)

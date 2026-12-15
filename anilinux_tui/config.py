@@ -3,7 +3,6 @@
 import glob
 import json
 import os
-import sys
 
 APP_NAME = "AniLinux Terminal"
 APP_VERSION = "1.0.0"
@@ -75,7 +74,8 @@ def _migrate_old_dirs():
 def ensure_dirs():
     _migrate_old_dirs()
     os.makedirs(DATA_DIR, exist_ok=True)
-    os.makedirs(CONFIG_DIR, exist_ok=True)
+    # La config guarda el token de sesión: directorio solo para el dueño.
+    os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
 
 def find_apk():
     """Busca el APK en rutas habituales o en las variables ANILINUX_APK / KAWAII_APK.
@@ -91,8 +91,15 @@ def find_apk():
             hits.append(os.path.realpath(c))
     for folder in (_home("Descargas"), _home("Downloads")):
         hits.extend(glob.glob(os.path.join(folder, "app-release*.apk")))
-    hits = sorted(set(hits),
-                  key=lambda p: os.path.getmtime(p), reverse=True)
+    hits = [h for h in set(hits) if os.path.isfile(h)]
+
+    def _mtime(p):
+        try:
+            return os.path.getmtime(p)
+        except OSError:
+            return 0.0        # carrera/symlink roto: cuenta como antiguo
+
+    hits.sort(key=_mtime, reverse=True)
     return hits[0] if hits else None
 
 # --- Preferencias -------------------------------------------------------

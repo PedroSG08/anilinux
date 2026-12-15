@@ -59,6 +59,7 @@ class App:
         self._previewing = False
         self._catalog_refresher = None   # refresco de catálogo al reproducir
         self._refreshing = False         # guard anti-reentrada
+        self._stats_cache = None         # conteos de la cabecera (con caché)
 
     def set_catalog_refresher(self, fn):
         """Registra el refresco de catálogo (main) para reintentar al
@@ -66,14 +67,16 @@ class App:
         self._catalog_refresher = fn
 
     def _try_refresh_catalog(self, ep=None):
-        """Fuerza una comprobación del catálogo upstream; True si se hizo.
+        """Fuerza una comprobación del catálogo upstream.
 
-        Lo usa el flujo de reproducción cuando un episodio no tiene
-        servidores o todos fallan: el catálogo local puede estar atrasado
-        respecto al GitHub de la app oficial.  El llamador decide si
-        reintentar (una sola vez por reproducción)."""
+        Devuelve el estado (``updated``/``current``/``failed``/
+        ``unavailable``/``skipped``) o ``""`` si no hay refresher, ya hay
+        uno en curso o explotó.  Lo usa el flujo de reproducción cuando
+        un episodio no tiene servidores o todos fallan: el llamador
+        decide si reintentar (una sola vez por reproducción) según el
+        estado, sin fingir que el catálogo quedó actualizado si falló."""
         if self._catalog_refresher is None or self._refreshing:
-            return False
+            return ""
         self._refreshing = True
         try:
             if ep is not None:
@@ -90,10 +93,12 @@ class App:
                     pass
             status = self._catalog_refresher()
         except Exception:
-            return False
+            return ""
         finally:
             self._refreshing = False
-        return status in ("updated", "current")
+        if status == "updated":
+            self._stats_cache = None
+        return status if isinstance(status, str) else "current"
 
     # ================================================================= #
     # ciclo principal
@@ -103,8 +108,8 @@ class App:
             print("Necesitas una terminal interactiva (TTY) para ejecutar la TUI.")
             sys.exit(1)
         self._restore = tui.make_raw()
-        self.scr.enter()
         try:
+            self.scr.enter()
             self.rail_loop()
         finally:
             self.scr.leave()
@@ -119,7 +124,12 @@ class App:
         while True:
             # El contenido de la sección seleccionada se muestra ya, sin
             # necesidad de pulsar →.  →/Enter entra a elegir una opción.
-            self.run_section(self.SECTIONS[sel], preview=True)
+            # Ctrl+C llega como señal (setcbreak con ISIG): capturarla
+            # aquí para salir limpio desde cualquier pantalla.
+            try:
+                self.run_section(self.SECTIONS[sel], preview=True)
+            except KeyboardInterrupt:
+                return
             try:
                 key = tui.read_key()
             except (KeyboardInterrupt, EOFError):
@@ -130,17 +140,26 @@ class App:
                 sel = (sel + 1) % len(self.SECTIONS)
             elif key in ("enter", "right"):
                 self.flash_msg = None
-                self.run_section(self.SECTIONS[sel])
-            elif key == "q":
-                if self.confirm("¿Salir de AniLinux Terminal?", default=True):
+                try:
+                    self.run_section(self.SECTIONS[sel])
+                except KeyboardInterrupt:
                     return
-            elif key == "ctrl+c":
+            elif key == "q":
+                try:
+                    if self.confirm("¿Salir de AniLinux Terminal?", default=True):
+                        return
+                except KeyboardInterrupt:
+                    return
+            elif key in ("ctrl+c", "eof"):
                 return
 
     # ================================================================= #
     # encuadre base
     # ================================================================= #
     def _terminal(self):
+        # Reconsultar el tamaño: la ventana puede haberse redimensionado
+        # desde que se entró en la pantalla alterna.
+        self.scr.size = self.scr.poll_size()
         return self.scr.size
 
     def draw_base(self, active, title, hint, rail_sel=-1):
@@ -155,8 +174,12 @@ class App:
         # línea de estado bajo la cabecera
         user_txt = self.session.label + (f" · {self.session.user.get('points', 0)} pts"
                                          if self.session.is_logged and self.session.user else "")
-        stats = (f"{self.db.count_animes()} animes · {self.db.count_episodes()} episodios · "
-                 f"{self.db.count_servers()} servidores")
+        if self._stats_cache is None:
+            self._stats_cache = (
+                f"{self.db.count_animes()} animes · "
+                f"{self.db.count_episodes()} episodios · "
+                f"{self.db.count_servers()} servidores")
+        stats = self._stats_cache
         left = f" Cuenta: {user_txt}"[: max(0, W - visible_len(C.strip(stats)) - 2)]
         line = pad(left, max(0, W - visible_len(stats))) + stats + " "
         self.scr.move(1, 0)
@@ -190,10 +213,6 @@ class App:
             self.scr.write(C.RAIL_BG + pad(item, rail_w - 1) + C.RESET)
         # pie
         hint_line = hint if hint else ""
-        if self.flash_msg and time.time() - self.flash_ts < 10:
-            tone, text = self.flash_msg
-            col = {"info": C.OK, "warn": C.WARN, "err": C.ERR}.get(tone, C.FG)
-            hint_line = hint_line + "   " if hint_line else ""
         self.scr.move(H - 1, 0)
         display = fit(hint_line, max(0, W - 2))
         self.scr.write(C.STATUS_BG + pad(" " + display, W) + C.RESET)
@@ -330,7 +349,7 @@ class App:
             self.scr.write("\x1b[?25l")
             if key == "enter":
                 return value if password else value.strip()
-            elif key in ("esc", "q"):
+            elif key == "esc":
                 return None
             elif key == "backspace":
                 if cursor > 0:
@@ -348,15 +367,12 @@ class App:
                 cursor = max(0, cursor - 1)
             elif key == "right":
                 cursor = min(len(value), cursor + 1)
+            elif key == "space":
+                value = value[:cursor] + " " + value[cursor:]
+                cursor += 1
             elif isinstance(key, str) and len(key) == 1 and key >= " ":
                 value = value[:cursor] + key + value[cursor:]
                 cursor += 1
-
-    @staticmethod
-    def _start(shown, cursor, width):
-        _, start = _visible_window(shown, cursor, width)
-        return start
-
 
     # ================================================================= #
     # enrutamiento de secciones
@@ -591,14 +607,27 @@ class App:
             self.scr.write("\x1b[?25l")
             if key == "enter":
                 return value.strip()
-            elif key in ("esc", "q"):
+            elif key == "esc":
                 return None
             elif key == "backspace":
                 if cursor > 0:
                     value = value[:cursor - 1] + value[cursor:]
                     cursor -= 1
+            elif key == "delete":
+                value = value[:cursor] + value[cursor + 1:]
             elif key == "ctrl+u":
                 value, cursor = "", 0
+            elif key == "home":
+                cursor = 0
+            elif key == "end":
+                cursor = len(value)
+            elif key == "left":
+                cursor = max(0, cursor - 1)
+            elif key == "right":
+                cursor = min(len(value), cursor + 1)
+            elif key == "space":
+                value = value[:cursor] + " " + value[cursor:]
+                cursor += 1
             elif isinstance(key, str) and len(key) == 1 and key >= " ":
                 value = value[:cursor] + key + value[cursor:]
                 cursor += 1
@@ -649,8 +678,13 @@ class App:
             "viewed": self.db.has_list("UserView", uid, anime_id),
         }
 
-    def list_row(self, a):
-        st = self.anime_flags(a["id"])
+    def list_row(self, a, flags=None):
+        if flags is None:
+            st = self.anime_flags(a["id"])
+        else:
+            fav, seeing, later, viewed = flags
+            st = {"fav": fav, "seeing": seeing, "later": later,
+                  "viewed": viewed}
         parts = []
         if st["fav"]:
             parts.append(C.ACCENT + "★" + C.RESET)
@@ -676,15 +710,25 @@ class App:
                 f"{config.fmt_views(a['views'])} vistas")
         return (line, None)
 
-    def list_screen(self, title, rows, empty_text="No hay animes."):
-        """Lista navegable de animes. Devuelve None al salir."""
+    def list_screen(self, title, rows, empty_text="No hay animes.",
+                    reload_rows=None):
+        """Lista navegable de animes. Devuelve None al salir.
+
+        ``reload_rows`` (callable -> filas nuevas) se usa en las listas
+        filtradas del perfil: tras quitar un elemento vuelve a pedir las
+        filas para que desaparezca de la lista abierta."""
         if not rows:
             self.flash(empty_text, "warn")
             return None
         sel, offset = 0, 0
+        items = None        # se construye una vez (y al tocar una lista)
         while True:
             y, x, h, w = self.draw_base(None, title, HINT_LIST)
-            items = [self.list_row(a) for a in rows]
+            if items is None:
+                all_flags = self.db.user_flags(
+                    self.session.user_id, [a["id"] for a in rows])
+                items = [self.list_row(a, all_flags.get(a["id"]))
+                         for a in rows]
             count = min(h - 1, len(rows))
             self.menu(y, x + 1, count, w - 3, items, sel, offset)
             offset = self._fix_offset(sel, offset, count, len(rows))
@@ -701,16 +745,51 @@ class App:
                 anime = rows[sel]
                 self.db.push_search(anime["id"])
                 self.anime_detail(anime)
+                items = None        # las marcas pudieron cambiar en el detalle
+                if reload_rows is not None:
+                    rows = reload_rows()
+                    if not rows:
+                        self.flash(empty_text, "warn")
+                        return None
+                    sel = min(sel, len(rows) - 1)
             elif key in ("esc", "left", "q"):
                 return None
             elif key == "f":
                 self.toggle_user_list("UserFavorite", rows[sel]["id"], "favorito")
+                items = None
+                if reload_rows is not None:
+                    rows = reload_rows()
+                    if not rows:
+                        self.flash(empty_text, "warn")
+                        return None
+                    sel = min(sel, len(rows) - 1)
             elif key == "t":
                 self.toggle_user_list("UserWatchLater", rows[sel]["id"], "ver más tarde")
+                items = None
+                if reload_rows is not None:
+                    rows = reload_rows()
+                    if not rows:
+                        self.flash(empty_text, "warn")
+                        return None
+                    sel = min(sel, len(rows) - 1)
             elif key == "g":
                 self.toggle_user_list("UserWatching", rows[sel]["id"], "siguiendo")
+                items = None
+                if reload_rows is not None:
+                    rows = reload_rows()
+                    if not rows:
+                        self.flash(empty_text, "warn")
+                        return None
+                    sel = min(sel, len(rows) - 1)
             elif key == "v":
                 self.mark_anime_viewed(rows[sel])
+                items = None
+                if reload_rows is not None:
+                    rows = reload_rows()
+                    if not rows:
+                        self.flash(empty_text, "warn")
+                        return None
+                    sel = min(sel, len(rows) - 1)
 
     # ------------------------------------------------------------------ #
     # acciones de listas (locales + servidor si hay sesión)
@@ -735,6 +814,8 @@ class App:
                                        anime_id=anime_id)
                     self.flash(f"Cambio local ok; se reintentará al abrir ({exc})", "warn")
                     return
+                # Confirmado: una opuesta encolada sin red ya no debe replayarse.
+                self.db.cancel_pending_list_ops(uid, table, anime_id)
             self.flash(f"Añadido a {label}.", "ok")
         else:
             self.db.remove_list(table, uid, anime_id)
@@ -746,6 +827,7 @@ class App:
                                        anime_id=anime_id)
                     self.flash(f"Cambio local ok; se reintentará al abrir ({exc})", "warn")
                     return
+                self.db.cancel_pending_list_ops(uid, table, anime_id)
             self.flash(f"Quitado de {label}.", "info")
 
     def mark_anime_viewed(self, anime):
@@ -755,6 +837,7 @@ class App:
     # detalle de anime
     # ================================================================= #
     def anime_detail(self, anime):
+        sel, offset = 0, 0
         while True:
             y, x, h, w = self.draw_base(None, anime["name"], HINT_BACK)
             st = self.anime_flags(anime["id"])
@@ -789,7 +872,6 @@ class App:
                 self.scr.move(y + 3 + i, x + 2)
                 self.scr.write(C.FG + fit(ln, w - 4) + C.RESET)
             ymenu = y + 4 + head_n if head_n else y + 4
-            st = self.anime_flags(anime["id"])
             items = [
                 ("Ver episodios", None),
                 (("Quitar de favoritos") if st["fav"] else ("Marcar como favorito"), None),
@@ -800,7 +882,6 @@ class App:
                  else ("Marcar anime como visto"), None),
                 ("Volver", C.FG_DIM),
             ]
-            sel, offset = 0, 0
             mrows = len(items)
             while True:
                 self.menu(ymenu + 1, x + 2, min(mrows, max(1, h - (ymenu - y) - 1)),
@@ -836,7 +917,8 @@ class App:
             self.alert("Este anime no tiene episodios todavía.", title="Episodios")
             return
         uid = self.session.user_id
-        langs_cache = {e["id"]: self.db.languages_for_episode(e["id"]) for e in episodes}
+        langs_cache = self.db.languages_for_episodes(
+            [e["id"] for e in episodes])
         sel, offset = 0, 0
         while True:
             y, x, h, w = self.draw_base(None, f"{anime['name']} · Episodios", HINT_BACK +
@@ -846,11 +928,11 @@ class App:
             for e in episodes:
                 seen = C.OK + "✓ " + C.RESET if e["id"] in viewed else "   "
                 langs = " · ".join(config.LANGUAGE_SHORT.get(str(l), str(l))
-                                   for l in langs_cache[e["id"]])
+                                   for l in langs_cache.get(e["id"], []))
                 rows.append((f"{seen}Ep {e['number']:<4} {langs}", None))
             count = min(h - 1, len(rows))
             self.menu(y, x + 1, count, w - 3, rows, sel, offset)
-            self.scr.move(y + h if False else y + count, x + 1)
+            self.scr.move(y + count, x + 1)
             self.scr.write(C.FG_DIM + fit(f"{len(episodes)} episodios  ·  Enter: "
                                           "reproducir (mpv)  ·  v: ✓ visto", w - 2))
             key = tui.read_key()
@@ -873,6 +955,14 @@ class App:
             elif key in ("enter", "right"):
                 ep = episodes[sel]
                 self.episode_flow(anime, ep)
+                # Al volver, el flujo pudo refrescar el catalogo: releer
+                # episodios/idiomas para no mostrar una lista obsoleta.
+                fresh = self.db.episodes_for_anime(anime["id"])
+                if fresh:
+                    episodes = fresh
+                    langs_cache = self.db.languages_for_episodes(
+                        [e["id"] for e in episodes])
+                    sel = min(sel, len(episodes) - 1)
 
     def episode_flow(self, anime, ep, start_ms=0):
         """Idioma → reproducción automática (sin más menús).
@@ -880,13 +970,25 @@ class App:
         start_ms > 0 reanuda el capítulo en esa posición (Inicio → Continuar
         viendo)."""
         langs = self.db.languages_for_episode(ep["id"])
-        if not langs and self._try_refresh_catalog(ep):
-            langs = self.db.languages_for_episode(ep["id"])
+        refresh_st = ""
         if not langs:
+            refresh_st = self._try_refresh_catalog(ep)
+            if refresh_st in ("updated", "current"):
+                langs = self.db.languages_for_episode(ep["id"])
+        if not langs:
+            if refresh_st in ("failed", "unavailable"):
+                detalle = ("No se pudo comprobar ahora si hay una versión "
+                           "más nueva del catálogo (sin conexión o GitHub "
+                           "no disponible).")
+            elif refresh_st:
+                detalle = ("El catálogo está actualizado; si el episodio "
+                           "es muy reciente, espera unos minutos e "
+                           "inténtalo de nuevo.")
+            else:
+                detalle = ("Si el episodio es muy reciente, espera unos "
+                           "minutos e inténtalo de nuevo.")
             self.alert("No hay servidores disponibles para este episodio.\n\n"
-                       "El catálogo está actualizado; si el episodio es muy "
-                       "reciente, espera unos minutos e inténtalo de nuevo.",
-                       title="Reproducir")
+                       + detalle, title="Reproducir")
             return
         if len(langs) == 1:
             self.play_episode(anime, ep, langs[0], start_ms=start_ms)
@@ -926,27 +1028,71 @@ class App:
             return
         label = config.LANGUAGE_LABELS.get(str(lang), lang)
         refreshed = False
+        refresh_st = ""
+        changed = False
+        deadline = time.time() + 50     # presupuesto total resolviendo
         while True:
             players = [p for p in self.db.players_for_episode(ep["id"])
                        if str(p["language"]) == str(lang)]
+            sig = [(p.get("player_id"), p.get("link")) for p in players]
             errors = []
+            goto_next = False
+            played = False
             for i, p in enumerate(players):
                 srv = p.get("server_name") or f"Servidor {p['server_id']}"
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    errors.append(f"{srv}: tiempo agotado")
+                    break
                 self.draw_probe(ep, label, srv, i, len(players))
                 res, err = extractors.try_resolve(
-                    p, timeout=extractors.TIMEOUT)
+                    p, timeout=min(extractors.TIMEOUT, max(1.0, remaining)))
                 if res is None:
                     errors.append(f"{srv}: {err}")
                     continue
                 url, referer = res
-                self.play_in_window(url, referer, anime, ep, lang,
-                                    start_ms=start_ms)
-                return
-            if not refreshed and self._try_refresh_catalog(ep):
-                refreshed = True
+                played = True
+                nxt = self.play_in_window(url, referer, anime, ep, lang,
+                                          start_ms=start_ms)
+                if nxt:
+                    # Siguiente/anterior pedido desde el reproductor:
+                    # iterar (sin recursión) con el episodio nuevo.
+                    ep, start_ms = nxt, 0
+                    refreshed, refresh_st, changed = False, "", False
+                    deadline = time.time() + 50
+                    goto_next = True
+                break
+            if goto_next:
                 continue
-            nota = ("\n\nSe actualizó el catálogo automáticamente y se "
-                    "volvió a intentar." if refreshed else "")
+            if played:
+                return
+            if not refreshed:
+                refresh_st = self._try_refresh_catalog(ep)
+                if refresh_st == "updated":
+                    refreshed = True
+                    nueva = [p for p in self.db.players_for_episode(ep["id"])
+                             if str(p["language"]) == str(lang)]
+                    changed = ([(p.get("player_id"), p.get("link"))
+                                for p in nueva] != sig)
+                    if changed:
+                        deadline = time.time() + 50
+                        continue
+                    # El catálogo cambió pero estos players no: repetir
+                    # la misma resolución no arregla nada.
+                elif refresh_st == "current":
+                    refreshed = True
+            if refresh_st == "updated" and refreshed:
+                nota = ("\n\nSe actualizó el catálogo automáticamente y se "
+                        "volvió a intentar." if changed else
+                        "\n\nSe actualizó el catálogo automáticamente, "
+                        "pero este episodio no trajo servidores nuevos.")
+            elif refresh_st in ("failed", "unavailable"):
+                nota = ("\n\nNo se pudo comprobar si hay una versión más "
+                        "nueva del catálogo.")
+            elif refresh_st == "current":
+                nota = "\n\nEl catálogo ya estaba actualizado."
+            else:
+                nota = ""
             if not players:
                 self.alert("No hay servidores para ese idioma." + nota,
                            title="Reproducir")
@@ -1043,29 +1189,29 @@ class App:
         dur_ms = max(0, int(round(state["dur"] * 1000.0)))
         finished = (dur_ms > 0 and
                     (pos_ms >= dur_ms * 95 // 100 or
-                     pos_ms >= dur_ms - 15000))
+                     (dur_ms > 15000 and pos_ms >= dur_ms - 15000)))
 
         if act == "next" and next_ep:
             if finished:
                 self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             else:
                 self._save_playback_progress(anime, ep, pos_ms, dur_ms)
-            self.play_episode(anime, next_ep, lang)
-            return
+            return next_ep      # el llamador itera (sin recursión)
         if act == "prev" and prev_ep:
             if finished:
                 self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             else:
                 self._save_playback_progress(anime, ep, pos_ms, dur_ms)
-            self.play_episode(anime, prev_ep, lang)
-            return
+            return prev_ep
         if act == "back":
             if finished:
                 self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             else:
                 self._save_playback_progress(anime, ep, pos_ms, dur_ms)
             self.flash("Lista de capítulos.", "info")
-            return
+            return None
+        if rc is None:
+            return None         # mpv ni siquiera arrancó (aviso ya dado)
         if finished:
             self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             self.flash("Reproducción finalizada.", "info")
@@ -1299,6 +1445,7 @@ class App:
             return 0, 0
         deadline = time.time() + 0.35
         buf = b""
+        leftover, consumed = b"", False
         while time.time() < deadline:
             try:
                 r, _, _ = _sel.select([0], [], [], deadline - time.time())
@@ -1317,9 +1464,20 @@ class App:
             if m:
                 ch = int(m.group(1))
                 cw = int(m.group(2))
+                # Lo tecleado justo antes de la respuesta tambien se conserva
+                leftover, consumed = buf[:m.start()] + buf[m.end():], True
                 if ch > 0 and cw > 0:
+                    if leftover:
+                        tui._KEYBUF = leftover + tui._KEYBUF
                     return cw, ch
                 break
+        # Sin respuesta válida: devolver al buffer de teclado lo leído
+        # (pueden ser teclas del usuario pulsadas en esta ventana), en vez
+        # de descartarlo.
+        if not consumed:
+            leftover = buf
+        if leftover:
+            tui._KEYBUF = leftover + tui._KEYBUF
         return 0, 0
 
     def _paint_black_bg(self):
@@ -1433,10 +1591,19 @@ class App:
 
         via = self._play_via()
         go_full = via in ("kitty", "tct")
-        entered_fs = self._hypr_fullscreen(True) if go_full else None
-        if go_full:
-            self._paint_black_bg()   # tras fullscreen y su re-escalado
-        vo_args, geom = self._mpv_video_path(via, url, referer)
+        entered_fs = None
+        try:
+            entered_fs = self._hypr_fullscreen(True) if go_full else None
+            if go_full:
+                self._paint_black_bg()   # tras fullscreen y su re-escalado
+            vo_args, geom = self._mpv_video_path(via, url, referer)
+        except Exception:
+            # Si la preparación falla tras entrar en pantalla completa,
+            # deshacerla antes de propagar (el finally principal no
+            # llegaría a ejecutarse).
+            if entered_fs is True:
+                self._hypr_fullscreen(False, True)
+            raise
         ipc_path = _tf.gettempdir() + "/anilinux-mpv-%d" % os.getpid()
         argv = ["mpv"] + vo_args + [
                     "--hls-bitrate=max", "--msg-level=all=error",
@@ -1483,25 +1650,41 @@ class App:
         scrub = [-1.0]                   # posición visual del círculo (drag)
         ui_hidden = False                # >2 s sin mover el cursor
         ui_t0 = [None]                   # inicio de la cuenta atrás (1er dibujo)
+        ipc_dead = False                 # el socket IPC murio: salir del bucle
+        cb_hold_until = [0.0]            # tras un fallo guardando, reintentar en 5 s
         try:
             try:
                 proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
             except FileNotFoundError:
                 self.alert("mpv no está instalado.", title="mpv")
-                return 200, None, 0.0, 0.0
+                return None, None, 0.0, 0.0
+            connected = False
             deadline = time.time() + 5.0
             while time.time() < deadline:
+                cand = _sk.socket(_sk.AF_UNIX, _sk.SOCK_STREAM)
                 try:
-                    sock = _sk.socket(_sk.AF_UNIX, _sk.SOCK_STREAM)
-                    sock.connect(ipc_path)
-                    break
+                    cand.connect(ipc_path)
                 except OSError:
+                    cand.close()
                     if proc.poll() is not None:
                         break
                     time.sleep(0.08)
-            if sock is None:
+                    continue
+                sock = cand
+                connected = True
+                break
+            if not connected:
                 proc.terminate()
-                return (proc.returncode or 255), None, 0.0, 0.0
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                rc = proc.returncode if proc.returncode is not None else 255
+                return rc, None, 0.0, 0.0
             sock.setblocking(False)
             poll_t = 0.0
             while proc.poll() is None:
@@ -1517,12 +1700,13 @@ class App:
                         while True:
                             d = sock.recv(4096)
                             if not d:
+                                ipc_dead = True   # EOF: mpv cerró el IPC
                                 break
                             sockbuf += d
                     except (BlockingIOError, InterruptedError):
                         pass
                     except OSError:
-                        break                     # IPC muerto: mpv cayó
+                        ipc_dead = True           # IPC muerto: mpv cayó
                     nl = sockbuf.find(b"\n")
                     while nl >= 0:
                         line, sockbuf = sockbuf[:nl], sockbuf[nl + 1:]
@@ -1534,25 +1718,34 @@ class App:
                         except ValueError:
                             continue
                         _id = msg.get("request_id")
-                        if _id in rid_map and msg.get("error") == "success":
+                        if _id in rid_map:
+                            # Retirar SIEMPRE: si solo se retiran los
+                            # "success", las respuestas de error se
+                            # acumulan en el mapa sin límite.
                             name = rid_map.pop(_id)
-                            data = msg.get("data")
-                            if name == "time-pos" and \
-                                    isinstance(data, (int, float)):
-                                elapsed = data
-                            elif name == "duration" and \
-                                    isinstance(data, (int, float)):
-                                duration = max(0.0, data)
-                            elif name == "pause" and \
-                                    isinstance(data, bool):
-                                paused = data
+                            if msg.get("error") == "success":
+                                data = msg.get("data")
+                                if name == "time-pos" and \
+                                        isinstance(data, (int, float)):
+                                    elapsed = data
+                                elif name == "duration" and \
+                                        isinstance(data, (int, float)):
+                                    duration = max(0.0, data)
+                                elif name == "pause" and \
+                                        isinstance(data, bool):
+                                    paused = data
+                if ipc_dead:
+                    break       # sin IPC no hay quit ni progreso: salir ya
 
                 # ---------- guardado periódico del progreso ----------
-                if progress_cb is not None and elapsed >= 0:
+                if progress_cb is not None and elapsed >= 0 and \
+                        now >= cb_hold_until[0]:
                     try:
                         progress_cb(elapsed, duration)
                     except Exception:
-                        progress_cb = None
+                        # Un fallo transitorio no desactiva el guardado
+                        # para siempre: reintentar pasados unos segundos.
+                        cb_hold_until[0] = now + 5.0
 
                 # ---------- sondeo IPC + ratón ----------
                 if now >= poll_t:
@@ -1598,16 +1791,16 @@ class App:
                     # primer dibujo, no cuando mpv informa de la duración.
                     if not ui_hidden and not drag_on and \
                             drawn != (sec, paused, duration > 0):
-                        drawn = (sec, paused, duration > 0)
                         try:
                             zones, bar_span = self._draw_player_ui(
                                 y_top, y_bar, y_time, y_btn, W, elapsed,
                                 duration, paused, title,
                                 prev_ep is not None, next_ep is not None)
+                            drawn = (sec, paused, duration > 0)
                             if ui_t0[0] is None:
                                 ui_t0[0] = now    # arranca la cuenta atrás
                         except Exception:
-                            zones, bar_span = [], (0, 0)
+                            drawn = None        # reintentar en el siguiente ciclo
 
                 # ---------- teclado y ratón ----------
                 if 0 in r:
@@ -1648,7 +1841,7 @@ class App:
                                                 prev_ep is not None,
                                                 next_ep is not None)
                                     except Exception:
-                                        zones, bar_span = [], (0, 0)
+                                        zones = []   # bar_span se conserva (mouseup lo necesita)
                                     # el vídeo se sincroniza cada 0.5 s
                                     if now - last_scrub[0] >= 0.5:
                                         last_scrub[0] = now
@@ -1689,7 +1882,7 @@ class App:
                                         prev_ep is not None,
                                         next_ep is not None)
                                 except Exception:
-                                    zones, bar_span = [], (0, 0)
+                                    zones = []   # conservar bar_span para el arrastre
                                 self._ipc_send(sock, ["seek", scrub[0],
                                                       "absolute"])
                                 continue
@@ -1733,14 +1926,22 @@ class App:
                         # reproducción
                 if act is not None:
                     break
-            rc = proc.returncode if proc.returncode is not None else 0
         finally:
             if proc is not None and proc.poll() is None:
-                proc.terminate()
+                # Gracia breve: tras quit/EOF mpv puede estar saliendo solo;
+                # forzar SIGTERM ahi devolveria un codigo de error falso.
                 try:
-                    proc.wait(timeout=2)
+                    proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2)   # sin esto queda un zombie
+                        except subprocess.TimeoutExpired:
+                            pass
             if sock is not None:
                 try:
                     sock.close()
@@ -1757,6 +1958,10 @@ class App:
                 pass
             if go_full:
                 self._hypr_fullscreen(False, entered_fs is True)
+        # Código real tras esperar al proceso en el finally (antes se
+        # leía returncode=None como 0 aunque mpv siguiera vivo).
+        if proc is not None and proc.poll() is not None:
+            rc = proc.returncode
         return rc, act, elapsed, duration
 
     @staticmethod
@@ -1775,7 +1980,7 @@ class App:
         """Segundos → mm:ss (o h:mm:ss si supera la hora)."""
         try:
             secs = int(max(0, secs))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             secs = 0
         h, rem = divmod(secs, 3600)
         m, s = divmod(rem, 60)
@@ -1815,18 +2020,31 @@ class App:
                              position_ms, duration_ms, completed=True)
         if self.session.token:
             now = time.strftime("%Y-%m-%d %H:%M:%S")
-            ok_view = ok_progress = False
-            try:
-                self.api.add_view(self.session.token, anime["id"])
-                ok_view = True
-            except (ApiError, NetworkError):
-                self.db.queue_sync("add_view", uid, table_name="UserView",
-                                   anime_id=anime["id"], updated_at=now)
+            ok_view, ok_progress = True, False
+            # El servidor marca el ANIME entero como visto: solo se le
+            # avisa cuando todos sus episodios están vistos.  Terminar un
+            # capítulo suelto no debe marcar el anime completo.
+            total_eps = len(self.db.episodes_for_anime(anime["id"]))
+            if total_eps and len(
+                    self.db.viewed_episodes(uid, anime["id"])) >= total_eps:
+                try:
+                    self.api.add_view(self.session.token, anime["id"])
+                except (ApiError, NetworkError):
+                    ok_view = False
+                    self.db.queue_sync("add_view", uid,
+                                       table_name="UserView",
+                                       anime_id=anime["id"], updated_at=now)
             try:
                 self.api.update_progress(self.session.token, ep["id"], anime["id"],
                                          ep["number"], position_ms, duration_ms,
                                          True, now)
                 ok_progress = True
+                # Confirmado: un progreso parcial encolado antes no debe
+                # reproducirse después pisando este completado.
+                self.db.discard_pending_progress(uid, ep["id"])
+                if ok_view:
+                    self.db.cancel_pending_list_ops(uid, "UserView",
+                                                    anime["id"])
             except (ApiError, NetworkError):
                 self.db.queue_sync("progress", uid, episode_id=ep["id"],
                                    anime_id=anime["id"],
@@ -1844,24 +2062,55 @@ class App:
     def episode_unmark_viewed(self, anime, ep):
         uid = self.session.user_id
         self.db.unmark_episode_viewed(uid, ep["id"])
+        # Desmarcar también deshace el completado del progreso (local y,
+        # si hay sesión, en el servidor o encolado para el próximo arranque).
+        prev = self.db.progress_for_episode(uid, ep["id"]) or {}
+        pos = int(prev.get("position_ms") or 0)
+        dur = int(prev.get("duration_ms") or 0)
+        if prev:
+            self.db.put_progress(uid, ep["id"], anime["id"], ep["number"],
+                                 pos, dur, completed=False)
         if self.session.token:
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                self.api.update_progress(self.session.token, ep["id"],
+                                         anime["id"], ep["number"],
+                                         pos, dur, False, now)
+                self.db.discard_pending_progress(uid, ep["id"])
+            except (ApiError, NetworkError):
+                self.db.queue_sync("progress", uid, episode_id=ep["id"],
+                                   anime_id=anime["id"],
+                                   episode_number=ep["number"],
+                                   position_ms=pos, duration_ms=dur,
+                                   completed=False, updated_at=now)
+        # Simétrico a mark_episode_viewed: el servidor solo entiende el
+        # anime visto/no-visto en bloque, así que remove_view va solo si
+        # ya no queda ningún episodio visto del anime.
+        if self.session.token and not self.db.viewed_episodes(
+                uid, anime["id"]):
             try:
                 self.api.remove_view(self.session.token, anime["id"])
+                self.db.cancel_pending_list_ops(uid, "UserView",
+                                                anime["id"])
             except (ApiError, NetworkError):
                 self.db.queue_sync("remove_view", uid, table_name="UserView",
                                    anime_id=anime["id"])
                 self.flash("Servidor sin confirmar; se reintentará al abrir.", "warn")
+                return
         self.flash("Episodio desmarcado.", "info")
 
     # ------------------------------------------------------------------ #
     # últimos episodios y continuar viendo
     # ------------------------------------------------------------------ #
-    def scr_recent_episodes(self):
-        rows = [dict(r) for r in self.db.con.execute(
+    def _recent_episode_rows(self):
+        return [dict(r) for r in self.db.con.execute(
             "SELECT e.id AS episode_id, e.number AS episode_number, "
             "a.id AS anime_id, a.name, a.* "
             "FROM EpisodeEntity e INNER JOIN AnimeEntity a ON a.id = e.anime_id "
             "ORDER BY e.id DESC LIMIT 60").fetchall()]
+
+    def scr_recent_episodes(self):
+        rows = self._recent_episode_rows()
         if not rows:
             self.flash("Sin episodios en el catálogo.", "warn")
             return
@@ -1888,6 +2137,13 @@ class App:
                     return
                 r = rows[sel]
                 anime = self.db.anime_by_id(r["anime_id"])
+                if not anime:
+                    self.flash("Ese anime ya no está en el catálogo.", "warn")
+                    rows = self._recent_episode_rows()
+                    if not rows:
+                        return
+                    sel = min(sel, len(rows) - 1)
+                    continue
                 ep = {"id": r["episode_id"], "number": r["episode_number"],
                       "anime_id": r["anime_id"]}
                 self.episode_flow(anime, ep)
@@ -1976,8 +2232,13 @@ class App:
         if not self.session.is_logged:
             self.scr_auth(preview=preview)
             return
-        u = self.session.user or {}
+        sel, offset = 0, 0
         while True:
+            if not self.session.is_logged:
+                # p. ej. tras cerrar sesión: no seguir con el perfil viejo
+                self.scr_auth(preview=preview)
+                return
+            u = self.session.user or {}
             y, x, h, w = self.draw_base("perfil", "Perfil · sesión iniciada", HINT_BACK)
             prem = "  ★ PREMIUM" if u.get("is_premium") else ""
             self.scr.move(y, x + 1)
@@ -1997,7 +2258,6 @@ class App:
                 ("Cerrar sesión", C.WARN),
                 ("Volver", C.FG_DIM),
             ]
-            sel, offset = 0, 0
             while True:
                 self.menu(y + 3, x + 2, min(len(items), max(1, h - 4)), w - 4,
                           items, sel, offset)
@@ -2010,17 +2270,29 @@ class App:
                     sel = (sel + 1) % len(items)
                 elif key in ("enter", "right"):
                     if sel == 0:
-                        self.list_screen("★ Favoritos",
-                                         self.db.favorites(self.session.user_id))
+                        self.list_screen(
+                            "★ Favoritos",
+                            self.db.favorites(self.session.user_id),
+                            reload_rows=lambda: self.db.favorites(
+                                self.session.user_id))
                     elif sel == 1:
-                        self.list_screen("▶ Viendo",
-                                         self.db.watching(self.session.user_id))
+                        self.list_screen(
+                            "▶ Viendo",
+                            self.db.watching(self.session.user_id),
+                            reload_rows=lambda: self.db.watching(
+                                self.session.user_id))
                     elif sel == 2:
-                        self.list_screen("⌛ Ver más tarde",
-                                         self.db.watchlater(self.session.user_id))
+                        self.list_screen(
+                            "⌛ Ver más tarde",
+                            self.db.watchlater(self.session.user_id),
+                            reload_rows=lambda: self.db.watchlater(
+                                self.session.user_id))
                     elif sel == 3:
-                        self.list_screen("✓ Vistos",
-                                         self.db.viewed(self.session.user_id))
+                        self.list_screen(
+                            "✓ Vistos",
+                            self.db.viewed(self.session.user_id),
+                            reload_rows=lambda: self.db.viewed(
+                                self.session.user_id))
                     elif sel == 4:
                         self.sync_lists()
                     elif sel == 5:
@@ -2043,6 +2315,8 @@ class App:
     # ------------------------------------------------------------------ #
     def scr_auth(self, preview=False):
         while True:
+            if self.session.is_logged:
+                return      # login/registro ya hechos en otra vuelta
             y, x, h, w = self.draw_base("perfil", "Perfil · invitado", HINT_BACK)
             self.scr.move(y, x + 1)
             self.scr.write(C.FG +
@@ -2175,7 +2449,12 @@ class App:
             return
         self.flash("Sincronizando cuenta y listas…")
         self.draw_base(None, "Sincronizando…", "")
-        status, detail = accountsync.sync(self.api, self.db, self.session)
+        try:
+            status, detail = accountsync.sync(self.api, self.db, self.session)
+        except Exception as exc:
+            self.alert(f"La sincronización falló: {exc}\n\nTus datos "
+                       "locales no se han borrado.", title="Sincronizar listas")
+            return
         if status == "synced":
             self.flash(f"Listas sincronizadas: {detail}", "ok")
         elif not silent:
@@ -2187,6 +2466,7 @@ class App:
     # AJUSTES
     # ================================================================= #
     def scr_ajustes(self, preview=False):
+        sel, offset = 0, 0
         while True:
             y, x, h, w = self.draw_base("ajustes", "Ajustes", HINT_BACK)
             items = [
@@ -2198,7 +2478,6 @@ class App:
                 ("ℹ Acerca de", None),
                 ("Volver", C.FG_DIM),
             ]
-            sel, offset = 0, 0
             while True:
                 self.menu(y + 1, x + 2, min(len(items), max(1, h - 2)), w - 4,
                           items, sel, offset)
@@ -2226,15 +2505,26 @@ class App:
                 elif key in ("esc", "left"):
                     return
 
+    def _draw_busy(self, text):
+        """Pantalla de espera con actividad (para operaciones largas)."""
+        self.flash(text)
+        y, x, h, w = self.draw_base(None, "Sincronizando…", "")
+        self.scr.move(y, x + 2)
+        self.scr.write(C.OK + fit(text, max(0, w - 4)) + C.RESET)
+        self.scr.flush()
+
     def do_incremental_sync(self):
-        self.flash("Sincronizando catálogo…")
-        self.draw_base(None, "Sincronizando…", "")
+        self._draw_busy("Sincronizando catálogo…")
         try:
-            applied = self.db.incremental_sync(self.api)
+            applied = self.db.incremental_sync(
+                self.api,
+                progress=lambda n: self._draw_busy(
+                    "Sincronizando… (%d filas en la última página)" % n))
         except (ApiError, NetworkError) as exc:
             self.alert(str(exc), title="Sincronización incremental")
             return
         self.db.set_meta("last_sync", time.strftime("%Y-%m-%d %H:%M:%S"))
+        self._stats_cache = None
         self.alert(f"Listo: {applied} filas nuevas/actualizadas desde el servidor.",
                    title="Sincronización incremental")
 
@@ -2244,13 +2534,14 @@ class App:
                             "¿Continuar?", title="Catálogo completo"):
             return
         def progress(target, last_id):
-            self.flash(f"Sincronizando {target}… (id {last_id})", "info")
+            self._draw_busy(f"Sincronizando {target}… (hasta id {last_id})")
         try:
             self.db.bootstrap_from_api(self.api, progress)
         except (ApiError, NetworkError) as exc:
             self.alert(str(exc), title="Catálogo completo")
             return
         self.db.set_meta("last_sync", time.strftime("%Y-%m-%d %H:%M:%S"))
+        self._stats_cache = None
         self.alert(f"Catálogo completo descargado: {self.db.count_animes()} animes, "
                    f"{self.db.count_episodes()} episodios.",
                    title="Catálogo completo")

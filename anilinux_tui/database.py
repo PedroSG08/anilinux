@@ -12,11 +12,10 @@ Sincronización incremental con POST /sync usando cursores:
   lpua  = MAX(PlayerEntity.updated_at)
 """
 import os
+import shutil
 import sqlite3
 import time
 import zipfile
-
-from . import api as api_mod
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS AnimeEntity (
@@ -106,7 +105,14 @@ CREATE TABLE IF NOT EXISTS PendingSync (
 CREATE TABLE IF NOT EXISTS _kmeta (k TEXT PRIMARY KEY, v TEXT);
 CREATE INDEX IF NOT EXISTS idx_episodes_anime ON EpisodeEntity(anime_id);
 CREATE INDEX IF NOT EXISTS idx_players_episode ON PlayerEntity(episode_id);
+CREATE INDEX IF NOT EXISTS idx_players_updated ON PlayerEntity(updated_at);
+CREATE INDEX IF NOT EXISTS idx_animes_updated ON AnimeEntity(updated_at);
 CREATE INDEX IF NOT EXISTS idx_progress_updated ON WatchProgressEntity(updated_at);
+CREATE INDEX IF NOT EXISTS idx_progress_user_updated ON WatchProgressEntity(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_fav_user_updated ON UserFavorite(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_watching_user_updated ON UserWatching(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_later_user_updated ON UserWatchLater(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_view_user_updated ON UserView(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_pending_user ON PendingSync(user_id, id);
 """
 
@@ -138,6 +144,24 @@ SRC_UPSERT = {
 
 def _now():
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _safe_int(value, default=0):
+    """int() tolerante: None/texto no numerico -> default (sin abortar el lote)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+def _safe_float(value, default=0.0):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 class Catalog:
@@ -200,20 +224,53 @@ class Catalog:
     # ------------------------------------------------------------------ #
     # importación del catálogo incluido en el APK
     # ------------------------------------------------------------------ #
+    @staticmethod
+    def _apk_db_name(names):
+        """Nombre de la BD del catálogo dentro del APK (por prioridad).
+
+        Dos pasadas para no depender del orden del ZIP: primero la ruta
+        exacta, luego cualquier kawaii_animes.db, y solo al final otro
+        .db bajo assets/."""
+        for wanted in ("assets/databases/kawaii_animes.db",):
+            if wanted in names:
+                return wanted
+        for n in names:
+            if n.endswith("kawaii_animes.db"):
+                return n
+        for n in names:
+            if n.endswith(".db") and n.startswith("assets/"):
+                return n
+        return None
+
+    @staticmethod
+    def _valid_catalog_file(path):
+        """True si el archivo es una BD SQLite de catalogo sana y con datos."""
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+            try:
+                ok = con.execute("PRAGMA integrity_check").fetchone()
+                if not ok or ok[0] != "ok":
+                    return False
+                tables = {r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'")}
+                if not {"AnimeEntity", "EpisodeEntity", "PlayerEntity",
+                        "ServerEntity"} <= tables:
+                    return False
+                return con.execute(
+                    "SELECT COUNT(*) FROM AnimeEntity").fetchone()[0] > 0
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return False
+
     def import_from_apk(self, apk_path, progress=None):
-        """Extrae la base de datos del APK y la usa como catálogo."""
+        """Extrae la base de datos del APK y la usa como catálogo.
+
+        La BD extraída se valida (integridad + tablas + datos) antes de
+        sustituir la actual; si no es válida se conserva la anterior y
+        se guarda una copia en ``<bd>.bak-import`` por seguridad."""
         with zipfile.ZipFile(apk_path) as zf:
-            names = zf.namelist()
-            target = None
-            for n in names:
-                if n == "assets/databases/kawaii_animes.db":
-                    target = n
-                    break
-            if not target:
-                for n in names:
-                    if n.endswith(".db"):
-                        target = n
-                        break
+            target = self._apk_db_name(zf.namelist())
             if not target:
                 raise FileNotFoundError("El APK no contiene una base de datos.")
             tmp = self.path + ".import"
@@ -223,12 +280,32 @@ class Catalog:
                     if not chunk:
                         break
                     dst.write(chunk)
+        if not self._valid_catalog_file(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise ValueError("la base de datos del APK no es válida")
+        if os.path.isfile(self.path):
+            try:
+                shutil.copyfile(self.path, self.path + ".bak-import")
+            except OSError:
+                pass
         self.close()
+        # Al sustituir el archivo hay que retirar también el WAL/SHM del
+        # anterior: si quedaran, SQLite podría aplicar sus frames a la
+        # base nueva (de otro origen) al abrirla.
+        for suffix in ("-wal", "-shm"):
+            try:
+                os.remove(self.path + suffix)
+            except OSError:
+                pass
         os.replace(tmp, self.path)
         self.con = sqlite3.connect(self.path)
         self.con.row_factory = sqlite3.Row
-        self.con.executescript(SCHEMA)
+        self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA foreign_keys=ON")
+        self.con.executescript(SCHEMA)
         self.con.commit()
         return self.count_animes()
 
@@ -238,17 +315,15 @@ class Catalog:
 
         * Servidores: se toman del APK pero con dominio canónico (el APK
           nuevo los lleva ofuscados como kce1…; el real sale por nombre).
-        * Animes/episodios: INSERT OR REPLACE (contenido de catálogo).
+          Si el canónico sale vacío se conserva el embed local previo.
+        * Animes: REPLACE solo si el ``updated_at`` del APK no es más
+          viejo que el local (un APK atrasado no regresa metadatos ya
+          sincronizados).  Episodios: REPLACE (sin marca temporal útil).
         * Players: INSERT OR IGNORE para no pisar los tokens viejos,
           que siguen operativos (los kp2 del APK aún no se reproduzcan).
         """
-        target = None
         with zipfile.ZipFile(apk_path) as zf:
-            for n in zf.namelist():
-                if n.endswith("kawaii_animes.db") or \
-                        (n.endswith(".db") and n.startswith("assets/")):
-                    target = n
-                    break
+            target = self._apk_db_name(zf.namelist())
             if not target:
                 raise FileNotFoundError("El APK no contiene base de datos.")
             tmp = self.path + ".apkmerge"
@@ -264,21 +339,30 @@ class Catalog:
             for r in self.con.execute(
                     "SELECT id, name, position, embed, status "
                     "FROM apkmerge.ServerEntity"):
+                emb = extractors.canonical_embed(r["name"], r["embed"])
+                if not emb:
+                    # Sin dominio resoluble para este servidor: no borrar
+                    # un embed local que pudiera seguir siendo válido.
+                    prev = self.con.execute(
+                        "SELECT embed FROM ServerEntity WHERE id = ?",
+                        (r["id"],)).fetchone()
+                    emb = prev[0] if prev else ""
                 self.con.execute(
                     "INSERT OR REPLACE INTO ServerEntity "
                     "(id, name, position, embed, status) VALUES (?,?,?,?,?)",
-                    (r["id"], r["name"], r["position"],
-                     extractors.canonical_embed(r["name"], r["embed"]),
-                     r["status"]))
+                    (r["id"], r["name"], r["position"], emb, r["status"]))
             self.con.execute(
                 "INSERT OR REPLACE INTO AnimeEntity "
                 "(id, name, name_alternative, poster, banner, overview, "
                 "aired, type, status, genres, rating, vote_average, season, "
                 "broadcast, prequel, sequel, related, views, updated_at) "
-                "SELECT id, name, name_alternative, poster, banner, "
-                "overview, aired, type, status, genres, rating, "
-                "vote_average, season, broadcast, prequel, sequel, related, "
-                "views, updated_at FROM apkmerge.AnimeEntity")
+                "SELECT inc.id, inc.name, inc.name_alternative, inc.poster, "
+                "inc.banner, inc.overview, inc.aired, inc.type, inc.status, "
+                "inc.genres, inc.rating, inc.vote_average, inc.season, "
+                "inc.broadcast, inc.prequel, inc.sequel, inc.related, "
+                "inc.views, inc.updated_at FROM apkmerge.AnimeEntity inc "
+                "WHERE NOT EXISTS (SELECT 1 FROM AnimeEntity cur "
+                "WHERE cur.id = inc.id AND cur.updated_at > inc.updated_at)")
             self.con.execute(
                 "INSERT OR REPLACE INTO EpisodeEntity "
                 "(id, number, anime_id, created_at, ad_rewarded) "
@@ -294,6 +378,13 @@ class Catalog:
             added = self.count_players() - before
             return added, self.count_animes(), self.count_players()
         finally:
+            # Rollback primero: un error a mitad deja la transacción
+            # abierta, y sin DESHACERLA el DETACH falla en silencio y la
+            # conexión queda apegada a la temporal (ya borrada).
+            try:
+                self.con.rollback()
+            except sqlite3.Error:
+                pass
             try:
                 self.con.execute("DETACH DATABASE apkmerge")
             except sqlite3.Error:
@@ -313,23 +404,31 @@ class Catalog:
         `bootstrap_done` cuando hay animes: el API v4 actual devuelve
         `a/e/p` vacíos, así que un resultado vacío no debe darse por bueno.
         """
+        complete = True
         for target in BULK_TARGETS:
             last_id = 0
             guard = 0
+            target_done = False
             while guard < 1000:
                 guard += 1
                 resp = api_ref.bulk_sync(target, last_id, BULK_PAGE)
                 self.apply_sync_payload(resp)
-                new_last = int(resp.get("li", last_id) or last_id)
+                new_last = _safe_int(resp.get("li"), last_id)
                 has_more = bool(resp.get("hm"))
                 if progress:
                     progress(target, new_last)
-                # Sin más páginas o sin avance de cursor: no insistir.
-                if not has_more or new_last <= last_id:
+                # Sin más páginas: objetivo completo.  Sin avance: cortar
+                # sin darlo por completo (la API no progresa con esto).
+                if not has_more:
+                    target_done = True
+                    break
+                if new_last <= last_id:
                     break
                 last_id = new_last
+            if not target_done:
+                complete = False
         total = self.count_animes()
-        if total > 0:
+        if total > 0 and complete:
             self.set_meta("bootstrap_done", "1")
         return total
 
@@ -338,46 +437,63 @@ class Catalog:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _anime_row(d):
-        return (d.get("id"), d.get("n"), d.get("na"), d.get("p"), d.get("b"),
-                d.get("o"), d.get("ai"), d.get("t", "TV"), int(d.get("s", 0) or 0),
-                d.get("g"), d.get("r"), float(d.get("va", 0) or 0), d.get("sn"),
-                int(d.get("bc", 0) or 0), d.get("pq"), d.get("sq"), d.get("rl"),
-                int(d.get("v", 0) or 0), d.get("ua", ""))
+        return (_safe_int(d.get("id"), None), d.get("n") or "", d.get("na"),
+                d.get("p"), d.get("b"), d.get("o"), d.get("ai"),
+                d.get("t") or "TV", _safe_int(d.get("s")),
+                d.get("g"), d.get("r"), _safe_float(d.get("va")), d.get("sn"),
+                _safe_int(d.get("bc")), d.get("pq"), d.get("sq"), d.get("rl"),
+                _safe_int(d.get("v")), d.get("ua") or "")
 
     @staticmethod
     def _episode_row(d):
-        return (d.get("id"), int(d.get("n", 0) or 0), d.get("aid"), d.get("ca", ""))
+        return (_safe_int(d.get("id"), None), _safe_int(d.get("n")),
+                _safe_int(d.get("aid")), d.get("ca") or "")
 
     @staticmethod
     def _player_row(d):
-        return (d.get("id"), d.get("lk", ""), str(d.get("lg", "0")),
-                int(d.get("sid", 0) or 0), int(d.get("eid", 0) or 0), d.get("ua", ""))
+        return (_safe_int(d.get("id"), None), d.get("lk") or "",
+                str(d.get("lg")) if d.get("lg") is not None else "0",
+                _safe_int(d.get("sid")), _safe_int(d.get("eid")),
+                d.get("ua") or "")
 
     @staticmethod
     def _server_row(d):
-        name = d.get("n", "")
-        return (d.get("id"), name, int(d.get("po", 0) or 0),
-                extractors.canonical_embed(name, d.get("em", "")), d.get("st"))
+        name = d.get("n") or ""
+        st = d.get("st")
+        return (_safe_int(d.get("id"), None), name, _safe_int(d.get("po")),
+                extractors.canonical_embed(name, d.get("em") or ""),
+                None if st is None else _safe_int(st))
 
     def _upsert(self, target, rows):
+        """Inserta filas de un target SIN confirmar (lo hace apply_sync_payload)."""
         if not rows:
             return 0
         stmt = SRC_UPSERT[target]
-        args = [self._server_row(d) for d in rows] if target == "server" else \
-               [self._anime_row(d) for d in rows] if target == "anime" else \
-               [self._episode_row(d) for d in rows] if target == "episode" else \
-               [self._player_row(d) for d in rows]
-        self.con.executemany(stmt, args)
-        self.con.commit()
+        builder = {"server": self._server_row, "anime": self._anime_row,
+                   "episode": self._episode_row,
+                   "player": self._player_row}[target]
+        # Filas sin id entero valido se descartan: un id None en una PK
+        # INTEGER crearia un rowid autogenerado silenciosamente.
+        args = [r for r in (builder(d) for d in rows) if r[0] is not None]
+        if args:
+            self.con.executemany(stmt, args)
         return len(args)
 
     def apply_sync_payload(self, payload):
-        """Procesa un SyncResponseDto: {'a':[], 'e':[], 'p':[], 's':[], ...}."""
-        n = 0
-        n += self._upsert("anime", payload.get("a") or [])
-        n += self._upsert("episode", payload.get("e") or [])
-        n += self._upsert("player", payload.get("p") or [])
-        n += self._upsert("server", payload.get("s") or [])
+        """Procesa un SyncResponseDto: {'a':[], 'e':[], 'p':[], 's':[], ...}.
+
+        Todo el paquete va en una transacción: si una parte falla, no se
+        confirma nada (los cursores no avanzan a medias)."""
+        try:
+            n = 0
+            n += self._upsert("anime", payload.get("a") or [])
+            n += self._upsert("episode", payload.get("e") or [])
+            n += self._upsert("player", payload.get("p") or [])
+            n += self._upsert("server", payload.get("s") or [])
+            self.con.commit()
+        except Exception:
+            self.con.rollback()
+            raise
         return n
 
     def incremental_sync(self, api_ref, progress=None):
@@ -399,7 +515,9 @@ class Catalog:
             new_lei = self.max_episode_id()
             new_laua = self.max_anime_updated()
             new_lpua = self.max_player_updated()
-            if applied == 0 and (new_lei == lei and new_laua == laua and new_lpua == lpua):
+            # Si los cursores no avanzaron, la siguiente peticion seria
+            # identica (aunque esta trajera filas): parar, no repetir 200x.
+            if new_lei == lei and new_laua == laua and new_lpua == lpua:
                 break
             lei, laua, lpua = int(new_lei or lei), new_laua, new_lpua
         return total
@@ -413,8 +531,12 @@ class Catalog:
             if row is None:
                 return None
             return row[0]
-        except sqlite3.Error:
-            return None
+        except sqlite3.Error as exc:
+            # Una tabla opcional ausente cuenta como vacía; cualquier otro
+            # error (p. ej. corrupción) debe verse, no disfrazarse de 0.
+            if "no such table" in str(exc):
+                return None
+            raise
 
     def count_animes(self):
         return int(self._scalar("SELECT COUNT(*) FROM AnimeEntity") or 0)
@@ -484,15 +606,6 @@ class Catalog:
 
     def with_language(self, lang, limit=60):
         return self._rows(
-            self._anime_sql("AND p.language = ? GROUP BY a.id ORDER BY MAX(p.id) DESC LIMIT ?")
-            .replace(
-                "SELECT a.id, a.name, a.name_alternative, a.poster, a.banner, a.overview, "
-                "a.aired, a.type, a.status, a.genres, a.rating, a.vote_average, a.season, "
-                "a.broadcast, a.prequel, a.sequel, a.related, a.views, a.updated_at ",
-                "SELECT a.id, a.name, a.name_alternative, a.poster, a.banner, a.overview, "
-                "a.aired, a.type, a.status, a.genres, a.rating, a.vote_average, a.season, "
-                "a.broadcast, a.prequel, a.sequel, a.related, a.views, a.updated_at "),
-            (lang, limit)) if False else self._rows(
             "SELECT a.id, a.name, a.name_alternative, a.poster, a.banner, a.overview, "
             "a.aired, a.type, a.status, a.genres, a.rating, a.vote_average, a.season, "
             "a.broadcast, a.prequel, a.sequel, a.related, a.views, a.updated_at "
@@ -503,12 +616,14 @@ class Catalog:
     def search(self, query, limit=80):
         q = f"%{query.strip()}%"
         return self._rows(self._anime_sql(
-            "AND (a.name LIKE ? OR a.name_alternative LIKE ?) ORDER BY a.name ASC"),
-            (q, q))[:limit]
+            "AND (a.name LIKE ? OR a.name_alternative LIKE ?) "
+            "ORDER BY a.name ASC LIMIT ?"),
+            (q, q, int(limit)))
 
     def by_genre(self, genre, limit=200):
-        return self._rows(self._anime_sql("AND a.genres LIKE ? ORDER BY a.name ASC"),
-                          (f"%{genre}%",))
+        return self._rows(self._anime_sql(
+            "AND a.genres LIKE ? ORDER BY a.name ASC LIMIT ?"),
+            (f"%{genre}%", int(limit)))
 
     def calendar(self, broadcast_day):
         return self._rows(self._anime_sql(
@@ -548,18 +663,61 @@ class Catalog:
             "ORDER BY language ASC", (int(episode_id),)).fetchall()
         return [r[0] for r in rows]
 
+    def languages_for_episodes(self, episode_ids):
+        """Idiomas de muchos episodios en una sola consulta (para listados).
+
+        Devuelve ``{episode_id: [idiomas]}`` con listas ordenadas, igual
+        que ``languages_for_episode``; los episodios sin players no
+        aparecen en el dict."""
+        ids = [int(i) for i in episode_ids]
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        out = {}
+        for eid, lang in self.con.execute(
+                "SELECT DISTINCT episode_id, language FROM PlayerEntity "
+                "WHERE episode_id IN (%s) ORDER BY episode_id, language"
+                % marks, ids):
+            out.setdefault(int(eid), []).append(lang)
+        return out
+
+    def user_flags(self, user_id, anime_ids):
+        """Banderas de listas de varios animes en 4 consultas.
+
+        Devuelve ``{anime_id: (fav, viendo, luego, visto)}`` para los
+        animes que estén en alguna lista; sustituye a llamar a
+        ``has_list`` cuatro veces por fila en los listados."""
+        ids = [int(i) for i in anime_ids]
+        flags = {i: [False, False, False, False] for i in ids}
+        if not ids:
+            return {}
+        marks = ",".join("?" for _ in ids)
+        tables = ("UserFavorite", "UserWatching", "UserWatchLater",
+                  "UserView")
+        for pos, table in enumerate(tables):
+            for (aid,) in self.con.execute(
+                    "SELECT anime_id FROM %s WHERE user_id = ? "
+                    "AND anime_id IN (%s)" % (table, marks),
+                    [int(user_id)] + ids):
+                if int(aid) in flags:
+                    flags[int(aid)][pos] = True
+        return {i: tuple(v) for i, v in flags.items()}
+
     def build_player_url(self, player):
-        """URL de página real de reproducción (igual que la app): los links
-        del catálogo van revertidos; la página es {embed}e/{link invertido}."""
-        url = (player.get("link") or "").strip()
-        if url.startswith("http"):
-            return url
-        embed = (player.get("embed") or "").strip()
-        if embed:
-            if embed.endswith("/"):
-                return embed + "e/" + url[::-1]
-            return embed + "/e/" + url[::-1]
-        return url
+        """URL de página real de reproducción (igual que la app).
+
+        Delega en extractors (dominio canónico + inversión del enlace);
+        devuelve "" si el enlace es kp2: (ofuscado, sin página construible)
+        o si el servidor no tiene embed utilizable."""
+        link = (player.get("link") or "").strip()
+        if not link or link.startswith("kp2:"):
+            return ""
+        try:
+            return extractors.embed_page_url(
+                extractors.canonical_embed(player.get("server_name"),
+                                           player.get("embed")), link)
+        except extractors.ResolveError:
+            return ""
 
     def genres(self):
         counts = {}
@@ -599,16 +757,40 @@ class Catalog:
             f"SELECT COUNT(*) FROM {table} WHERE anime_id = ? AND user_id = ?",
             (int(anime_id), int(user_id))))
 
-    def add_list(self, table, user_id, anime_id, updated_at=None):
+    def add_list(self, table, user_id, anime_id, updated_at=None,
+                 _commit=True):
         self.con.execute(
             f"INSERT OR REPLACE INTO {table} (anime_id, user_id, updated_at) VALUES (?, ?, ?)",
             (int(anime_id), int(user_id), updated_at or _now()))
-        self.con.commit()
+        if _commit:
+            self.con.commit()
 
-    def remove_list(self, table, user_id, anime_id):
+    def remove_list(self, table, user_id, anime_id, _commit=True):
         self.con.execute(
             f"DELETE FROM {table} WHERE anime_id = ? AND user_id = ?",
             (int(anime_id), int(user_id)))
+        if _commit:
+            self.con.commit()
+
+    def discard_pending_progress(self, user_id, episode_id):
+        """Descarta el progreso encolado de un episodio ya confirmado."""
+        self.con.execute(
+            "DELETE FROM PendingSync WHERE user_id = ? AND op = 'progress' "
+            "AND episode_id = ?", (int(user_id), int(episode_id)))
+        self.con.commit()
+
+    def cancel_pending_list_ops(self, user_id, table_name, anime_id):
+        """Descarta adds/removes pendientes de una lista ya confirmada.
+
+        Al aplicar online un cambio (o al encolar el opuesto) la
+        intención anterior encolada sin red no debe reproducirse luego:
+        era justo lo contrario de lo confirmado."""
+        self.con.execute(
+            "DELETE FROM PendingSync WHERE user_id = ? AND table_name = ? "
+            "AND anime_id = ? AND op IN ('add_favorite','remove_favorite',"
+            "'add_watching','remove_watching','add_watchlater',"
+            "'remove_watchlater','add_view','remove_view')",
+            (int(user_id), table_name, int(anime_id)))
         self.con.commit()
 
     # ------------------------------------------------------------------ #
@@ -678,7 +860,8 @@ class Catalog:
 
     def put_progress(self, user_id, episode_id, anime_id, episode_number,
                      position_ms=0, duration_ms=0, completed=True,
-                     updated_at=None):
+                     updated_at=None, _commit=True):
+        """Guarda progreso; ``_commit=False`` para lotes en una transacción."""
         self.con.execute(
             "INSERT OR REPLACE INTO WatchProgressEntity "
             "(episode_id, user_id, anime_id, episode_number, position_ms, duration_ms, "
@@ -686,7 +869,8 @@ class Catalog:
             (int(episode_id), int(user_id), int(anime_id), int(episode_number),
              int(position_ms), int(duration_ms), updated_at or _now(),
              1 if completed else 0))
-        self.con.commit()
+        if _commit:
+            self.con.commit()
 
     def delete_progress_anime(self, user_id, anime_id):
         self.con.execute(
@@ -717,27 +901,36 @@ class Catalog:
     # sincronización de listas del servidor
     # ------------------------------------------------------------------ #
     def merge_server_lists(self, user_id, lists):
-        """Aplica GET /auth/lists/all a las tablas locales del usuario."""
-        self.con.execute("DELETE FROM UserFavorite WHERE user_id = ?", (user_id,))
-        self.con.execute("DELETE FROM UserWatching WHERE user_id = ?", (user_id,))
-        self.con.execute("DELETE FROM UserWatchLater WHERE user_id = ?", (user_id,))
-        self.con.execute("DELETE FROM UserView WHERE user_id = ?", (user_id,))
-        self.con.execute("DELETE FROM WatchProgressEntity WHERE user_id = ?", (user_id,))
-        data = ((lists.get("favorites"), "UserFavorite"),
-                (lists.get("watching"), "UserWatching"),
-                (lists.get("watchlater"), "UserWatchLater"),
-                (lists.get("views"), "UserView"))
-        for rows, table in data:
-            for it in rows:
-                self.con.execute(
-                    f"INSERT OR IGNORE INTO {table} (anime_id, user_id, updated_at) "
-                    "VALUES (?, ?, ?)", (it["id"], user_id, it["ua"] or _now()))
-        for it in lists.get("progress", []):
-            if it["eid"] and it["aid"]:
-                self.put_progress(user_id, it["eid"], it["aid"], it["en"],
-                                  it["pos"], it["dur"], it["c"],
-                                  updated_at=it["ua"] or _now())
-        self.con.commit()
+        """Aplica GET /auth/lists/all a las tablas locales del usuario.
+
+        Todo va en una sola transacción: si algo falla a mitad se hace
+        rollback y las listas locales quedan como estaban (nada de
+        borrado parcial)."""
+        try:
+            self.con.execute("DELETE FROM UserFavorite WHERE user_id = ?", (user_id,))
+            self.con.execute("DELETE FROM UserWatching WHERE user_id = ?", (user_id,))
+            self.con.execute("DELETE FROM UserWatchLater WHERE user_id = ?", (user_id,))
+            self.con.execute("DELETE FROM UserView WHERE user_id = ?", (user_id,))
+            self.con.execute("DELETE FROM WatchProgressEntity WHERE user_id = ?", (user_id,))
+            data = ((lists.get("favorites") or [], "UserFavorite"),
+                    (lists.get("watching") or [], "UserWatching"),
+                    (lists.get("watchlater") or [], "UserWatchLater"),
+                    (lists.get("views") or [], "UserView"))
+            for rows, table in data:
+                for it in rows:
+                    self.con.execute(
+                        f"INSERT OR IGNORE INTO {table} (anime_id, user_id, updated_at) "
+                        "VALUES (?, ?, ?)", (it["id"], user_id, it["ua"] or _now()))
+            for it in lists.get("progress") or []:
+                if it["eid"] and it["aid"]:
+                    self.put_progress(user_id, it["eid"], it["aid"], it["en"],
+                                      it["pos"], it["dur"], it["c"],
+                                      updated_at=it["ua"] or _now(),
+                                      _commit=False)
+            self.con.commit()
+        except Exception:
+            self.con.rollback()
+            raise
 
     def local_list_ids(self, user_id):
         out = {}
@@ -770,21 +963,26 @@ class Catalog:
     # ------------------------------------------------------------------ #
     def queue_sync(self, op, user_id, table_name="", anime_id=0, episode_id=0,
                    episode_number=0, position_ms=0, duration_ms=0,
-                   completed=False, updated_at=None):
+                   completed=False, updated_at=None, _commit=True):
         """Guarda una operación que el servidor no confirmó.
 
         El progreso se agrupa: solo interesa el último estado de cada
-        episodio, así que se sustituye cualquier entrada anterior.
-        """
+        episodio, así que se sustituye cualquier entrada anterior.  En
+        listas se sustituye cualquier add/remove previo del mismo
+        anime: manda la intención más reciente, la opuesta encolada sin
+        red no debe resucitar un cambio ya deshecho."""
         if op == "progress":
             self.con.execute(
                 "DELETE FROM PendingSync WHERE user_id = ? AND op = 'progress' "
                 "AND episode_id = ?", (int(user_id), int(episode_id)))
         elif op.startswith(("add_", "remove_")):
             self.con.execute(
-                "DELETE FROM PendingSync WHERE user_id = ? AND op = ? "
-                "AND table_name = ? AND anime_id = ?",
-                (int(user_id), str(op), table_name, int(anime_id)))
+                "DELETE FROM PendingSync WHERE user_id = ? "
+                "AND table_name = ? AND anime_id = ? "
+                "AND op IN ('add_favorite','remove_favorite','add_watching',"
+                "'remove_watching','add_watchlater','remove_watchlater',"
+                "'add_view','remove_view')",
+                (int(user_id), table_name, int(anime_id)))
         self.con.execute(
             "INSERT INTO PendingSync "
             "(user_id, op, table_name, anime_id, episode_id, episode_number, "
@@ -793,7 +991,8 @@ class Catalog:
             (int(user_id), str(op), table_name, int(anime_id), int(episode_id),
              int(episode_number), int(position_ms), int(duration_ms),
              1 if completed else 0, updated_at or _now()))
-        self.con.commit()
+        if _commit:
+            self.con.commit()
 
     def pending_sync(self, user_id):
         rows = self.con.execute(
@@ -802,9 +1001,14 @@ class Catalog:
         return [dict(r) for r in rows]
 
     def clear_pending_sync(self, ids):
-        ids = [int(i) for i in ids]
+        ids = [i for i in (_safe_int(x, None) for x in ids) if i is not None]
         if not ids:
             return
-        marks = ",".join("?" for _ in ids)
-        self.con.execute(f"DELETE FROM PendingSync WHERE id IN ({marks})", ids)
+        # En trozos: un IN (...) con miles de ids superaria el limite de
+        # variables enlazadas de SQLite.
+        for k in range(0, len(ids), 500):
+            chunk = ids[k:k + 500]
+            marks = ",".join("?" for _ in chunk)
+            self.con.execute(
+                f"DELETE FROM PendingSync WHERE id IN ({marks})", chunk)
         self.con.commit()

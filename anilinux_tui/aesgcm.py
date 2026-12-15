@@ -77,7 +77,7 @@ class AES:
 
     def encrypt_block(self, block):
         if len(block) != 16:
-            raise ValueError
+            raise ValueError("el bloque AES debe medir 16 bytes")
         s = bytearray(block)
         for i in range(16):
             s[i] ^= self.rkb[i]
@@ -156,7 +156,13 @@ def _xor(a, b):
 
 
 def gcm_decrypt(key, iv, data, tag, aad=b"", tag_len=16):
-    """Devuelve texto claro o lanza ValueError si el tag no coincide."""
+    """Devuelve texto claro o lanza ValueError si el tag no coincide.
+
+    Solo IV de 96 bits (lo que emite Byse): con otro tamaño, J0 no es
+    IV||1 y este Ctr-base no serviría; se rechaza con error claro en
+    vez de un ValueError pelado desde encrypt_block."""
+    if len(iv) != 12:
+        raise ValueError("IV GCM inesperado (debe medir 12 bytes)")
     aes = AES(key)
     h_int = int.from_bytes(aes.encrypt_block(b"\0" * 16), "big")
     if len(tag) != tag_len:

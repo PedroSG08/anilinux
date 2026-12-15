@@ -65,7 +65,7 @@ class KawaiiApi:
     # transporte
     # ------------------------------------------------------------------ #
     def _call(self, method, path, body=None, token=None, query=None,
-              content_type="application/json"):
+              content_type="application/json", idempotent=True):
         url = self.base + path
         if query:
             url += "?" + urllib.parse.urlencode(query)
@@ -90,8 +90,23 @@ class KawaiiApi:
                 req = urllib.request.Request(url, data=data, headers=headers, method=method)
                 with urllib.request.urlopen(req, timeout=self.timeout, context=self._ctx) as resp:
                     raw = resp.read().decode("utf-8", "replace")
-                    return self._parse(resp.status, raw)
+                    payload = self._parse(resp.status, raw)
+                    # El API puede responder HTTP 200 con un error lógico
+                    # {"s": false, ...}: es un fallo, no una respuesta válida
+                    # (si no, auth/listas/sync lo leerían como vacío-ok).
+                    if isinstance(payload, dict) and payload.get("s") is False:
+                        raise ApiError(resp.status, payload.get("code", ""),
+                                       payload.get("msg") or
+                                       payload.get("message") or "")
+                    return payload
             except urllib.error.HTTPError as exc:
+                # Reintentar solo fallos transitorios (rate-limit / 5xx);
+                # un 4xx (credenciales, no encontrado...) es definitivo.
+                if exc.code in (429, 500, 502, 503, 504) and \
+                        attempt + 1 < self.retries:
+                    last_exc = exc
+                    time.sleep(0.6 * (attempt + 1))
+                    continue
                 raw = ""
                 try:
                     raw = exc.read().decode("utf-8", "replace")
@@ -100,14 +115,14 @@ class KawaiiApi:
                 payload = self._parse(exc.code, raw)
                 msg = (payload.get("msg") or payload.get("message") or "")
                 raise ApiError(exc.code, payload.get("code", ""), msg) from None
-            except urllib.error.URLError as exc:
+            except (urllib.error.URLError, TimeoutError,
+                    ssl.SSLError) as exc:
+                # Sin respuesta no se sabe si el servidor procesó la
+                # petición: solo se reintenta si es idempotente (login,
+                # registro o cambio de contraseña NO se repiten a ciegas).
                 last_exc = exc
-                time.sleep(0.6 * (attempt + 1))
-            except TimeoutError as exc:
-                last_exc = exc
-                time.sleep(0.6 * (attempt + 1))
-            except ssl.SSLError as exc:
-                last_exc = exc
+                if not idempotent:
+                    break
                 time.sleep(0.6 * (attempt + 1))
         raise NetworkError(str(last_exc or "timeout")) from last_exc
 
@@ -143,10 +158,12 @@ class KawaiiApi:
     # autenticación
     # ------------------------------------------------------------------ #
     def login(self, email, password):
-        return self._call("POST", "/auth/token", body={"e": email, "p": password})
+        return self._call("POST", "/auth/token", body={"e": email, "p": password},
+                          idempotent=False)
 
     def register(self, name, email, password):
-        return self._call("POST", "/auth/register", body={"n": name, "e": email, "p": password})
+        return self._call("POST", "/auth/register", body={"n": name, "e": email, "p": password},
+                          idempotent=False)
 
     def logout(self, token):
         return self._call("GET", "/auth/logout", token=token)
@@ -163,7 +180,8 @@ class KawaiiApi:
 
     def restore_password(self, email, code, new_password):
         return self._call("POST", "/auth/password/restore",
-                          body={"e": email, "c": code, "p": new_password})
+                          body={"e": email, "c": code, "p": new_password},
+                          idempotent=False)
 
     # ------------------------------------------------------------------ #
     # listas de usuario (favoritos / viendo / ver más tarde / vistos)
@@ -172,29 +190,29 @@ class KawaiiApi:
         body = {"aid": int(anime_id), "ua": updated_at or _now()}
         return self._call("POST", path, body=body, token=token)
 
-    def add_favorite(self, token, anime_id):
-        return self._list_op(token, "/auth/favorites/add", anime_id)
+    def add_favorite(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/favorites/add", anime_id, updated_at)
 
-    def remove_favorite(self, token, anime_id):
-        return self._list_op(token, "/auth/favorites/remove", anime_id)
+    def remove_favorite(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/favorites/remove", anime_id, updated_at)
 
-    def add_watching(self, token, anime_id):
-        return self._list_op(token, "/auth/watching/add", anime_id)
+    def add_watching(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/watching/add", anime_id, updated_at)
 
-    def remove_watching(self, token, anime_id):
-        return self._list_op(token, "/auth/watching/remove", anime_id)
+    def remove_watching(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/watching/remove", anime_id, updated_at)
 
-    def add_watchlater(self, token, anime_id):
-        return self._list_op(token, "/auth/watchlater/add", anime_id)
+    def add_watchlater(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/watchlater/add", anime_id, updated_at)
 
-    def remove_watchlater(self, token, anime_id):
-        return self._list_op(token, "/auth/watchlater/remove", anime_id)
+    def remove_watchlater(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/watchlater/remove", anime_id, updated_at)
 
-    def add_view(self, token, anime_id):
-        return self._list_op(token, "/auth/views/add", anime_id)
+    def add_view(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/views/add", anime_id, updated_at)
 
-    def remove_view(self, token, anime_id):
-        return self._list_op(token, "/auth/views/remove", anime_id)
+    def remove_view(self, token, anime_id, updated_at=None):
+        return self._list_op(token, "/auth/views/remove", anime_id, updated_at)
 
     def update_progress(self, token, episode_id, anime_id, episode_number,
                         position_ms=0, duration_ms=0, completed=True,
@@ -230,8 +248,8 @@ def parse_user(payload):
         "name": str(first(u, "n", "name", default="") or ""),
         "email": str(first(u, "e", "email", default="") or ""),
         "avatar": first(u, "a", "avatar"),
-        "is_premium": int(first(u, "ip", "isPremium", "iprem", default=0) or 0),
-        "points": int(first(u, "pk", "pointKawaii", "points", default=0) or 0),
+        "is_premium": _safe_int(first(u, "ip", "isPremium", "iprem", default=0) or 0),
+        "points": _safe_int(first(u, "pk", "pointKawaii", "points", default=0) or 0),
         "premium_entitlement": first(u, "pe", "premiumEntitlement"),
     }
 
@@ -247,26 +265,40 @@ def parse_auth(payload):
     return token, user
 
 
+def _safe_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
 def parse_lists(payload):
     """UserDataDto -> dict de listas normalizadas.
 
     Cada elemento ListItemDto es {id, ua}; el progreso además incluye
-    eid/aid/en/pos/dur/c/ua.  Se aceptan claves cortas y largas.
-    """
+    eid/aid/en/pos/dur/c/ua.  Se aceptan claves cortas y largas.  Una
+    clave ausente o con forma inesperada se trata como lista vacía (la
+    capa de sincronización conserva lo local no confirmado), y los
+    números malformados caen a 0 en vez de abortar la sincronización."""
     def items(root, *keys):
         raw = first(root, *keys, default=[]) or []
+        if not isinstance(raw, list):
+            return []
         out = []
         for it in raw:
             if not isinstance(it, dict):
                 continue
             out.append({
-                "id": int(first(it, "id", "aid", default=0) or 0),
+                "id": _safe_int(first(it, "id", "aid", default=0) or 0),
                 "ua": str(first(it, "ua", default="") or ""),
-                "eid": int(first(it, "eid", "episodeId", default=0) or 0),
-                "aid": int(first(it, "aid", "animeId", default=0) or 0),
-                "en": int(first(it, "en", "episodeNumber", default=0) or 0),
-                "pos": int(first(it, "pos", "positionMs", default=0) or 0),
-                "dur": int(first(it, "dur", "durationMs", default=0) or 0),
+                "eid": _safe_int(first(it, "eid", "episodeId", default=0) or 0),
+                "aid": _safe_int(first(it, "aid", "animeId", default=0) or 0),
+                "en": _safe_int(first(it, "en", "episodeNumber", default=0) or 0),
+                "pos": _safe_int(first(it, "pos", "positionMs", default=0) or 0),
+                "dur": _safe_int(first(it, "dur", "durationMs", default=0) or 0),
                 "c": bool(first(it, "c", "completed", default=False)),
             })
         return out

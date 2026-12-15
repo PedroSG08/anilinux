@@ -36,8 +36,17 @@ def _stamp_path():
     return os.path.join(config.CONFIG_DIR, "last_self_update")
 
 
+# Variables que redirigen el repositorio: se retiran para que ningún
+# entorno heredado desvíe status/fetch/merge a otro repo.
+_GIT_REDIRECT_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
+                      "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                      "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX")
+
+
 def _git_env():
     env = dict(os.environ)
+    for var in _GIT_REDIRECT_VARS:
+        env.pop(var, None)
     # Evita que git espere credenciales de forma interactiva en la TUI.
     env["GIT_TERMINAL_PROMPT"] = "0"
     return env
@@ -55,8 +64,9 @@ def _git(args, timeout=FETCH_TIMEOUT):
 
 def available():
     """True si hay git y el directorio del programa es un repositorio."""
+    # .git puede ser directorio o fichero (worktrees/submódulos).
     return (bool(shutil.which("git")) and
-            os.path.isdir(os.path.join(REPO_ROOT, ".git")))
+            os.path.exists(os.path.join(REPO_ROOT, ".git")))
 
 
 def _write_stamp():
@@ -68,13 +78,22 @@ def _write_stamp():
         pass
 
 
-def should_check(force=False):
-    """¿Toca comprobar actualizaciones en este arranque?"""
-    if force:
-        return available()
+def should_check(force=False, explicit=False):
+    """¿Toca comprobar actualizaciones en este arranque?
+
+    ``ANILINUX_NO_SELF_UPDATE`` es un interruptor absoluto: ni siquiera
+    ``--update`` lo salta.  El ajuste ``auto_update=False`` solo lo salta
+    ``--self-update`` explícito; ``force`` (de --update/--bootstrap) solo
+    salta el intervalo entre comprobaciones."""
     if os.environ.get("ANILINUX_NO_SELF_UPDATE", "").strip().lower() in (
             "1", "true", "yes", "on"):
         return False
+    if force and not explicit:
+        if not config.load_settings().get("auto_update", True):
+            return False
+        return available()
+    if force:
+        return available()
     if not config.load_settings().get("auto_update", True):
         return False
     if not available():
@@ -148,8 +167,15 @@ def check(force=False):
 
 
 def reexec():
-    """Vuelve a lanzar el programa con el código ya actualizado."""
+    """Vuelve a lanzar el programa con el código ya actualizado.
+
+    Devuelve False solo si no pudo relanzar (si execv tiene éxito nunca
+    hay retorno)."""
     script = LAUNCHER if os.path.isfile(LAUNCHER) else sys.argv[0]
+    if not os.path.isfile(script):
+        resolved = shutil.which(script)
+        if resolved:
+            script = resolved
     if not os.path.isfile(script):
         return False
     try:
