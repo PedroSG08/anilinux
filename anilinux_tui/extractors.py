@@ -1,25 +1,42 @@
 # -*- coding: utf-8 -*-
 """Resolución de servidores de streaming para AniLinux Terminal.
 
-Replica el flujo de la app oficial de Kawaii Animes:
+Replica el flujo de la app oficial de Kawaii Animes (versión de escritorio,
+que es la que el servidor acepta sin prueba nativa):
 
-  · Los enlaces del catálogo están "mezclados"; la app los revierte con
-    resolveTokenV28 (libprotection.so) antes de abrir la página. La página
-    real es  {servidor.embed}e/{link invertido}.
-  · LuluStream (luluvdoo.com): página XUpload con JavaScript empaquetado
-    (Dean-Edwards); tras desempaquetar queda  file:"...m3u8".
-  · Byse (byseraguci.com):  GET /api/videos/{id}  devuelve el blob
-    `playback` (AES-256-GCM con clave derivada de `key_parts` según
-    `version`); al descifrar queda JSON con sources[0].url.
+  · Los enlaces nuevos del catálogo vienen como `kp2:<token>`: el token
+    lleva el ID real barajado con una permutación derivada de
+    HMAC-SHA256(clave del catálogo, "kawaii-link-v2:"+sal) — ver
+    CompactCatalogCodec.decodeId / CompactCatalogLink.encode de la app
+    oficial.  Aquí se decodifica en Python puro (solo stdlib).
+  · La dirección de cada servidor viene como `kce1.<keyId>.server.<n>.embed.
+    <nonce>.<ciphertext>`: AES-256-GCM con la misma clave y AAD
+    "server:<n>:embed:v1"; al descifrar queda la URL real del servidor
+    (p. ej. https://byseraguci.com/).  Los `kce1.decoy-*` que entrega el
+    servidor sin las cabeceras de escritorio son señuelos aleatorios y
+    nunca deben pisar enlaces buenos ya conocidos.
+  · Los enlaces antiguos (planos) están revertidos: la página real es
+    {servidor.embed}e/{link invertido}.
+  · Delta/Byse (byseraguci.com): GET /api/videos/{id} + AES-256-GCM.
+  · Épsilon/Lulu (lplaygo.com): página XUpload con JS empaquetado.
+  · Gamma/VOE (allisonargueworker.com y espejos): la página trae un
+    `<script type="application/json">` ofuscado (rot13 + máscaras +
+    base64 + desplazamiento) cuyo JSON lleva el campo `source` (m3u8).
+  · Alpha/StreamWish (masukestin.com): página XUpload empaquetada.
 
-Devuelve (url_directa, referer) listos para mpv:
+Devuelve (url_directa, referer, cabeceras_extra) listos para mpv:
     mpv --referrer <referer> --user-agent <UA-iPhone> <url>
 
-IMPORTANTE (probado contra el CDN): solo Referer + UA-iPhone; añadir más
-cabeceras (Sec-Fetch-*, Accept-Language, ...) hace que el nginx devuelva 403.
+IMPORTANTE (probado contra el CDN): Delta/Gamma solo necesitan Referer +
+UA-iPhone (más cabeceras pueden dar 403 en su nginx), pero el CDN de
+Épsilon/Alpha (tnmr.org) rechaza el m3u8 sin Accept-Language; por eso las
+cabeceras extra viajan por servidor y mpv las recibe con
+--http-header-fields solo cuando hacen falta.
 """
 
 import base64
+import hashlib
+import hmac
 import json
 import re
 import socket
@@ -66,12 +83,8 @@ def _host_is(host, domain):
 
 
 def embed_page_url(server_embed, link):
-    """URL de la página de reproducción: embed + 'e/' + link invertido.
-
-    La inversión es exactamente resolveTokenV28 de la app (libprotection.so):
-    los enlaces del catálogo van revertidos y la app vuelve a invertirlos
-    para construir la URL pública.
-    """
+    """URL de la página de reproducción para enlaces antiguos (planos):
+    embed + 'e/' + link invertido (los enlaces legacy van revertidos)."""
     link = (link or "").strip()
     if link.startswith("http"):
         return link
@@ -81,6 +94,101 @@ def embed_page_url(server_embed, link):
     if not embed.endswith("/"):
         embed += "/"
     return embed + "e/" + link[::-1]
+
+
+# ------------------------------------------------- catálogo protegido -- #
+# Clave de contenido del catálogo de producción, tal como la trae empaquetada
+# la app oficial de escritorio (PackagedDesktopCatalogMaterial: tres bloques
+# XOR de 32 bytes; aquí ya combinados).  Es la misma clave que usa el
+# servidor para firmar los embeds `kce1.c2_…` y para barajar los `kp2:`.
+CATALOG_KEY_ID = "c2_bd0ac0000a0fdb33f6d738a1"
+CATALOG_KEY = bytes.fromhex(
+    "96e1f549291ecd02a716ddfc370266c25bde000c86862e3cc7f588d2c8aae133")
+
+
+def decode_kp2(value):
+    """Decodifica un token `kp2:` al ID real (12 caracteres).
+
+    Misma permutación que CompactCatalogCodec.decodeId de la app oficial:
+    seed = primeros 4 bytes (big-endian) de
+    HMAC-SHA256(CATALOG_KEY, "kawaii-link-v2:" + sal), donde sal son los
+    caracteres en las posiciones 0, middle+1 y último del payload; luego
+    swaps Fisher-Yates inversos, rotación y weave, y reverso final.
+    Levanta ResolveError si el token no tiene la forma esperada."""
+    value = (value or "").strip()
+    if not value.startswith("kp2:") or len(value) < 7:
+        raise ResolveError("enlace kp2 inválido")
+    payload = value[4:]
+    size = len(payload) - 3
+    if size < 0:
+        raise ResolveError("enlace kp2 inválido")
+    middle = size // 2
+    salt = payload[0] + payload[middle + 1] + payload[-1]
+    if not all(c.isalnum() and ord(c) < 128 for c in salt):
+        raise ResolveError("enlace kp2 inválido")
+    mixed = list(payload[1:middle + 1] + payload[middle + 2:-1])
+    digest = hmac.new(CATALOG_KEY, ("kawaii-link-v2:" + salt).encode(),
+                      hashlib.sha256).digest()
+    seed = int.from_bytes(digest[:4], "big")
+    swaps = [0] * size
+    state = seed or 2654435769
+    for i in range(size - 1, 0, -1):
+        state = (state ^ (state << 13)) & 0xFFFFFFFF
+        state = (state ^ (state >> 17)) & 0xFFFFFFFF
+        state = (state ^ (state << 5)) & 0xFFFFFFFF
+        swaps[i] = state % (i + 1)
+    for i in range(1, size):
+        mixed[i], mixed[swaps[i]] = mixed[swaps[i]], mixed[i]
+    if size == 0:
+        return ""
+    rotation = seed % size
+    woven = (mixed[-rotation:] + mixed[:-rotation]) if rotation else mixed[:]
+    out = [""] * size
+    left, right = 0, size - 1
+    for i, ch in enumerate(woven):
+        if (i + seed) % 2 == 0:
+            out[left] = ch
+            left += 1
+        else:
+            out[right] = ch
+            right -= 1
+    return "".join(reversed(out))
+
+
+def _b64u_decode(s):
+    s = (s or "").strip().replace("-", "+").replace("_", "/")
+    return base64.b64decode(s + "=" * (-len(s) % 4))
+
+
+def decrypt_embed(embed):
+    """Descifra un embed `kce1.<keyId>.server.<n>.embed.<nonce>.<ct>`
+    (AES-256-GCM, AAD "server:<n>:embed:v1") y devuelve la URL real.
+    Levanta ResolveError si no es un embed de producción descifrable
+    (señuelo decoy-*, clave de staging desconocida, etc.)."""
+    parts = (embed or "").strip().split(".")
+    if len(parts) != 7 or parts[0] != "kce1" or parts[2] != "server" \
+            or parts[4] != "embed":
+        raise ResolveError("embed protegido inválido")
+    if parts[1] != CATALOG_KEY_ID:
+        raise ResolveError("embed protegido con otra clave")
+    if not parts[3].isdigit():
+        raise ResolveError("embed protegido inválido")
+    try:
+        nonce = _b64u_decode(parts[5])
+        blob = _b64u_decode(parts[6])
+    except Exception:
+        raise ResolveError("embed protegido ilegible")
+    if len(nonce) != 12 or len(blob) < 16:
+        raise ResolveError("embed protegido inválido")
+    aad = ("server:%s:embed:v1" % parts[3]).encode()
+    try:
+        plain = gcm_decrypt(CATALOG_KEY, nonce, blob[:-16], blob[-16:], aad)
+    except ValueError:
+        raise ResolveError("embed protegido inválido")
+    url = plain.decode("utf-8", "replace").strip()
+    if not url.startswith("http"):
+        raise ResolveError("embed protegido inválido")
+    return url
 
 
 # ----------------------------------------------------------------- red -- #
@@ -229,18 +337,18 @@ def resolve_lulu(page_url):
             if unpacked:
                 u = _find_m3u8(unpacked)
                 if u:
-                    return u, page_url
+                    return u, page_url, {"Accept-Language": ACCEPT_LANG}
         u = _find_m3u8(t)
         if u:
-            return u, page_url
+            return u, page_url, {"Accept-Language": ACCEPT_LANG}
 
     # última red de seguridad: página entera
     u = _find_m3u8(html)
     if u:
-        return u, page_url
+        return u, page_url, {"Accept-Language": ACCEPT_LANG}
     u = re.search(r'(https?://[^"\']{10,}?\.m3u8[^"\']*)', html)
     if u:
-        return u.group(1), page_url
+        return u.group(1), page_url, {"Accept-Language": ACCEPT_LANG}
     raise ResolveError("no se encontró el enlace del vídeo en la página")
 
 
@@ -330,16 +438,159 @@ def resolve_byse(page_url):
         raise ResolveError("el descifrado devolvió datos inesperados")
     if not url:
         raise ResolveError("la fuente del vídeo no está disponible")
-    return url, origin + "/"
+    return url, origin + "/", {}
+
+
+# ----------------------------------------------------------------- VOE -- #
+# Gamma (VOE): la página final trae un <script type="application/json"> con
+# un array cuyo primer elemento es la configuración ofuscada; también puede
+# traer `var sources = {...}` con "hls" en base64 o un `MKGMa="..."`.
+# Portado de VoeSXExtractor de la app oficial.
+_VOE_MASKS = ("@$", "^^", "~@", "%?", "*~", "!!", "#&")
+_RE_VOE_SOURCES = re.compile(r"var\s+sources\s*=\s*(\{.*?\})\s*;", re.S)
+_RE_VOE_JSONSCRIPT = re.compile(
+    r'<script[^>]*type="application/json"[^>]*>(.*?)</script>', re.S | re.I)
+_RE_VOE_MKGMA = re.compile(r'MKGMa="([^"]+)"')
+_RE_VOE_VAR_SOURCE = re.compile(r"var\s+source\s*=\s*'(https?://[^']+)'")
+_RE_JS_REDIRECT = re.compile(
+    r"(?:window\.)?location\.href\s*=\s*'(https?://[^']+)'")
+_RE_M3U8_URL = re.compile(r"https?://[^\s\"']+\.m3u8[^\s\"']*")
+
+
+def _voe_b64decode(s):
+    try:
+        return base64.b64decode(
+            (s or "") + "=" * (-len(s or "") % 4)).decode("utf-8", "replace")
+    except Exception:
+        return ""
+
+
+def _voe_rot13(s):
+    out = []
+    for c in s:
+        if "A" <= c <= "Z":
+            out.append(chr((ord(c) - 65 + 13) % 26 + 65))
+        elif "a" <= c <= "z":
+            out.append(chr((ord(c) - 97 + 13) % 26 + 97))
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _voe_shift3(s):
+    return "".join(chr(ord(c) - 3) for c in s)
+
+
+def _voe_decode_config(obfuscated, use_masks=True):
+    """rot13 → máscaras a '_' → fuera '_' → base64 → -3 → reverso → base64."""
+    s = _voe_rot13((obfuscated or "").strip())
+    if use_masks:
+        for mask in _VOE_MASKS:
+            s = s.replace(mask, "_")
+    s = s.replace("_", "")
+    s = _voe_b64decode(s)
+    s = _voe_shift3(s)
+    s = s[::-1]
+    return _voe_b64decode(s)
+
+
+def _voe_source_from_config(text):
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(obj, list):
+        obj = obj[0] if obj else None
+    if isinstance(obj, dict):
+        src = obj.get("source")
+        if isinstance(src, str) and src.startswith("http"):
+            return src
+    return None
+
+
+def resolve_voe(page_url):
+    """Gamma/VOE: sigue redirects HTTP y de JS entre espejos, y extrae el
+    m3u8 de la configuración ofuscada de la página."""
+    url = page_url
+    html = ""
+    for _ in range(4):
+        html = _http(url, {
+            "User-Agent": IOS_UA,
+            "Accept": ACCEPT_HTML,
+            "Accept-Language": ACCEPT_LANG,
+            "Upgrade-Insecure-Requests": "1",
+        })
+        # 1) var sources = {"hls": "<base64 o url>", ...};
+        m = _RE_VOE_SOURCES.search(html)
+        if m:
+            try:
+                hls = json.loads(m.group(1)).get("hls") or ""
+            except ValueError:
+                hls = ""
+            if hls:
+                decoded = _voe_b64decode(hls) if not hls.startswith("http") \
+                    else hls
+                if _RE_M3U8_URL.search(decoded):
+                    return decoded, url, {}
+                if _RE_M3U8_URL.search(hls):
+                    return hls, url, {}
+        # 2) <script type="application/json"> ofuscado
+        m = _RE_VOE_JSONSCRIPT.search(html)
+        if m:
+            raw = m.group(1).strip()
+            try:
+                arr = json.loads(raw)
+                obf = arr[0] if isinstance(arr, list) and arr else raw
+            except ValueError:
+                obf = raw
+            if isinstance(obf, str) and obf.strip():
+                src = _voe_source_from_config(
+                    _voe_decode_config(obf, use_masks=True))
+                if src:
+                    return src, url, {}
+        # 3) var source = '...' (descartando el vídeo de prueba)
+        m = _RE_VOE_VAR_SOURCE.search(html)
+        if m and "test-videos.co.uk" not in m.group(1):
+            return m.group(1), url, {}
+        # 4) MKGMa="..." dentro de cualquier script
+        for sb in _RE_SCRIPT.finditer(html):
+            mm = _RE_VOE_MKGMA.search(sb.group(1))
+            if mm:
+                src = _voe_source_from_config(
+                    _voe_decode_config(mm.group(1), use_masks=False))
+                if src:
+                    return src, url, {}
+        # Sin fuente: ¿la página redirige por JS a otro espejo /e/...?
+        mm = _RE_JS_REDIRECT.search(html)
+        if mm and "/e/" in mm.group(1):
+            url = mm.group(1)
+            continue
+        break
+    raise ResolveError("no se encontró el enlace del vídeo en la página")
 
 
 # --------------------------------------------------------------- despacho -- #
 _HOST_MAP = (
     (("luluvdoo.com", "lulustream.com", "luplaylu.com", "luluvdo.com",
-      "lulu.st"),
+      "lulu.st", "lplaygo.com"),
      resolve_lulu, "Epsilon"),
     (("byseraguci.com",), resolve_byse, "Delta"),
+    (("masukestin.com",), resolve_lulu, "Alpha"),
+    # Espejos VOE de Gamma: dominios «worker» que rotan entre entregas del
+    # catálogo; la web oficial de VOE redirige unos a otros.
+    (("allisonargueworker.com", "caseyseemavoid.com", "juliaeachsomeone.com",
+      "johnfullwonder.com"),
+     resolve_voe, "Gamma"),
 )
+
+# Extractor por nombre de servidor (como hace la app oficial): manda sobre
+# el host, porque los dominios de Gamma/Épsilon rotan entre espejos.
+_BY_SERVER = {
+    "delta": resolve_byse,
+    "epsilon": resolve_lulu,
+    "alpha": resolve_lulu,      # StreamWish: misma familia XUpload que Lulu
+    "gamma": resolve_voe,
+}
 
 # Dominios señuelo que la v4 API entrega en `em` y que NO existen en DNS
 # público (verificados el 2026-11-02): el verdadero de cada servidor es el
@@ -350,21 +601,34 @@ _POISON_HOSTS = ("byseragci.com", "biseraguci.com", "luluvdoq.com",
                  "masukestn.com", "disabled.invalid", "luluvdoo.com")
 
 # Servidor (por nombre) → dominio real de la página de reproducción.
+# Gamma y Épsilon con los valores descifrados de los embeds `kce1.c2_…`
+# actuales (allisonargueworker.com / lplaygo.com); los espejos antiguos
+# (johnfullwonder.com, lulustream.com) siguen funcionando vía redirect.
 CANONICAL_EMBEDS = {
     "delta": "https://byseraguci.com/",
-    "epsilon": "https://lulustream.com/",
-    "alpha": "https://masukestin.com/",      # sin extractor (fallo amable)
-    "gamma": "https://johnfullwonder.com/",  # íd.
+    "epsilon": "https://lplaygo.com/",
+    "alpha": "https://masukestin.com/",
+    "gamma": "https://allisonargueworker.com/",
 }
+
+
+def _is_kce1_decoy(embed):
+    parts = (embed or "").strip().split(".")
+    return len(parts) > 1 and parts[0] == "kce1" and "decoy" in parts[1]
 
 
 def canonical_embed(server_name, embed):
     """Devuelve el dominio confiable para ese servidor.
 
-    Si `embed` apunta a un dominio señuelo (o no es una URL útil) y el
-    nombre del servidor es conocido, se sustituye por el canónico.  Para
-    servidores desconocidos se respeta el embed solo si es una URL."""
-    host = _hostname(embed or "")
+    Un embed `kce1.…` de producción (no señuelo) se conserva tal cual:
+    su dominio real sale al descifrarlo (ver decrypt_embed).  Si `embed`
+    apunta a un dominio señuelo (o no es una URL útil) y el nombre del
+    servidor es conocido, se sustituye por el canónico.  Para servidores
+    desconocidos se respeta el embed solo si es una URL."""
+    embed = (embed or "").strip()
+    if embed.startswith("kce1.") and not _is_kce1_decoy(embed):
+        return embed
+    host = _hostname(embed)
     usable = bool(host) and not any(_host_is(host, h) for h in _POISON_HOSTS)
     key = (server_name or "").strip().lower()
     if key in CANONICAL_EMBEDS:
@@ -372,7 +636,39 @@ def canonical_embed(server_name, embed):
             return CANONICAL_EMBEDS[key]
         return embed or ""
     # servidor desconocido: solo vale si embed es una URL real no señuelo
-    return embed if usable and (embed or "").strip() else ""
+    return embed if usable and embed else ""
+
+
+def resolve_embed(player):
+    """URL real del servidor: descifra el embed `kce1.` si hace falta y,
+    si no se puede (señuelo, clave de staging…), cae al dominio canónico
+    por nombre de servidor."""
+    embed = (player.get("embed") or "").strip()
+    if embed.startswith("kce1.") and not _is_kce1_decoy(embed):
+        try:
+            return decrypt_embed(embed)
+        except ResolveError:
+            key = (player.get("server_name") or "").strip().lower()
+            return CANONICAL_EMBEDS.get(key, "")
+    return canonical_embed(player.get("server_name"), embed)
+
+
+def page_url_for(player):
+    """Página de reproducción de un player (para descargas y similares):
+    decodifica el `kp2:` si lo hay; con enlaces planos revierte el enlace
+    como siempre.  "" si no se puede construir."""
+    link = (player.get("link") or "").strip()
+    if not link or link.startswith("kce1."):
+        return ""
+    try:
+        embed = resolve_embed(player)
+        if link.startswith("kp2:"):
+            if not embed:
+                return ""
+            return embed.rstrip("/") + "/e/" + decode_kp2(link)
+        return embed_page_url(embed, link)
+    except ResolveError:
+        return ""
 
 
 def resolve(player):
@@ -384,27 +680,31 @@ def resolve(player):
     link = (player.get("link") or "").strip()
     if not link:
         raise ResolveError("el servidor no entregó enlace")
-    
-    # Los enlaces kp2: son tokens ofuscados por la librería nativa de la
-    # app oficial (libprotection.so): baraja los 12 caracteres del ID con
-    # una permutación distinta por token.  No hay decodificador puro
-    # verificado (el intento anterior fallaba en 107543 de 107544 pares
-    # conocidos), así que se falla con un error claro en vez de inventar
-    # un ID falso.  Los IDs planos de Delta/Épsilon llegan por la
-    # sincronización del API cuando el servidor los publica.
-    if link.startswith("kp2:"):
-        raise ResolveError("este enlace viene en formato kp2 (ofuscado) y "
-                           "todavía no se puede reproducir; prueba otro "
-                           "servidor del episodio")
+
     if link.startswith("kce1."):
-        # Token protegido del backend actual: sin la prueba nativa valida
-        # (catalogSyncProofV30 de libprotection.so) el servidor entrega
-        # señuelos kce1.decoy-*; el enlace real exige la app oficial.
-        raise ResolveError("este enlace viene protegido (kce1) y requiere "
-                           "la app oficial; prueba otro servidor del episodio")
-    
-    embed = canonical_embed(player.get("server_name"), player.get("embed"))
-    page = embed_page_url(embed, link)
+        # Un enlace de player `kce1.…` solo llega como señuelo
+        # (kce1.decoy-*.player.…): el enlace real de reproducción es el
+        # `kp2:` que entrega el sync con cabeceras de escritorio.
+        raise ResolveError("este enlace viene protegido (kce1) sin el "
+                           "token kp2 real; prueba otro servidor del "
+                           "episodio")
+
+    embed = resolve_embed(player)
+    if link.startswith("kp2:"):
+        # Token del catálogo de producción: se decodifica con la clave
+        # empaquetada de la app oficial y el ID va directo (sin revertir).
+        page = embed.rstrip("/") + "/e/" + decode_kp2(link) if embed else ""
+        if not page:
+            raise ResolveError("el servidor no tiene dirección configurada")
+    else:
+        # Enlace plano antiguo: va revertido (como siempre).
+        page = embed_page_url(embed, link)
+
+    # Extractor por nombre de servidor primero (los dominios rotan);
+    # luego por host de la página ya construida.
+    fn = _BY_SERVER.get((player.get("server_name") or "").strip().lower())
+    if fn is not None:
+        return fn(page)
     host = _hostname(page)
     for domains, fn, _label in _HOST_MAP:
         # Igualdad exacta/subdominio: nada de substring sobre el origen

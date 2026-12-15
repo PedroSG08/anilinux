@@ -526,29 +526,28 @@ class Catalog:
         return n
 
     def incremental_sync(self, api_ref, progress=None, token=None):
-        """Sincroniza el catálogo con el backend actual (apiv2) y, si ese
-        falla, con la v4 heredada.  Devuelve filas aplicadas."""
+        """Sincroniza el catálogo con el backend actual (apiv2, protocolo
+        de escritorio) y, si ese falla en la primera página, con la v4
+        heredada.  Devuelve filas aplicadas.
+
+        La paginación de apiv2 sigue el cursor `c` de cada respuesta
+        (lei/laua/lai/lpua/lpi), igual que la app oficial; sin cursor en
+        la respuesta se recalculan los máximos locales como antes."""
+        total = 0
+        if hasattr(api_ref, "sync_v2"):
+            total = self._incremental_sync_v2(api_ref, progress, token)
+            if total is not None:
+                return total
+            # None: la primera página v2 falló; probar la v4 heredada.
+            total = 0
         lei = int(self.max_episode_id() or 0)
         laua = self.max_anime_updated() or "1970-01-01"
         lpua = self.max_player_updated() or "1970-01-01"
-        total = 0
         guard = 0
-        use_v2 = hasattr(api_ref, "sync_v2")
-        first = True
         while guard < 2000:
             guard += 1
-            try:
-                if use_v2:
-                    resp = api_ref.sync_v2(lei, laua, lpua, token=token)
-                else:
-                    resp = api_ref.sync(lei, laua, lpua)
-            except Exception:
-                if first and use_v2:
-                    use_v2 = False        # respaldo: probar la v4
-                    continue
-                raise
-            first = False
-            applied = self.apply_sync_payload(resp, protect_links=use_v2)
+            resp = api_ref.sync(lei, laua, lpua)
+            applied = self.apply_sync_payload(resp, protect_links=False)
             total += applied
             if progress:
                 progress(applied)
@@ -557,11 +556,70 @@ class Catalog:
             new_lei = self.max_episode_id()
             new_laua = self.max_anime_updated()
             new_lpua = self.max_player_updated()
-            # Si los cursores no avanzaron, la siguiente peticion seria
-            # identica (aunque esta trajera filas): parar, no repetir 200x.
             if new_lei == lei and new_laua == laua and new_lpua == lpua:
                 break
             lei, laua, lpua = int(new_lei or lei), new_laua, new_lpua
+        return total
+
+    def _incremental_sync_v2(self, api_ref, progress, token):
+        """Bucle apiv2 con cursor del servidor.  None si la primera
+        petición falla (el llamador probará la v4); un fallo a mitad de
+        la paginación sí se propaga, pero lo ya aplicado queda aplicado."""
+        cur = {
+            "lei": int(self.max_episode_id() or 0),
+            "laua": self.max_anime_updated() or "1970-01-01",
+            "lai": int(self.max_anime_id() or 0),
+            "lpua": self.max_player_updated() or "1970-01-01",
+            "lpi": int(self.max_player_id() or 0),
+        }
+        # Reparación única: si la base guarda enlaces señuelo `kce1.…`
+        # (de syncs sin cabeceras de escritorio), se re-piden los players
+        # desde el principio; el servidor devuelve en kp2 real los que
+        # entraron desde la migración a apiv2 y pisa los señuelos.  Sin
+        # señuelos esto no se repite nunca (coste normal incremental).
+        if self._scalar(
+                "SELECT COUNT(*) FROM PlayerEntity WHERE link LIKE 'kce1.%'"):
+            cur["lpua"] = "1970-01-01"
+            cur["lpi"] = 0
+        total = 0
+        guard = 0
+        while guard < 2000:
+            guard += 1
+            try:
+                resp = api_ref.sync_v2(
+                    cur["lei"], cur["laua"], cur["lpua"], token=token,
+                    lai=cur["lai"], lpi=cur["lpi"])
+            except Exception:
+                if guard == 1 and total == 0:
+                    return None
+                raise
+            applied = self.apply_sync_payload(resp, protect_links=True)
+            total += applied
+            if progress:
+                progress(applied)
+            if not resp.get("hm"):
+                break
+            nxt = resp.get("c")
+            if isinstance(nxt, dict) and nxt:
+                new_cur = {
+                    "lei": _safe_int(nxt.get("lei"), cur["lei"]),
+                    "laua": str(nxt.get("laua") or cur["laua"]),
+                    "lai": _safe_int(nxt.get("lai"), cur["lai"]),
+                    "lpua": str(nxt.get("lpua") or cur["lpua"]),
+                    "lpi": _safe_int(nxt.get("lpi"), cur["lpi"]),
+                }
+            else:
+                new_cur = {
+                    "lei": int(self.max_episode_id() or cur["lei"]),
+                    "laua": self.max_anime_updated() or cur["laua"],
+                    "lai": int(self.max_anime_id() or cur["lai"]),
+                    "lpua": self.max_player_updated() or cur["lpua"],
+                    "lpi": int(self.max_player_id() or cur["lpi"]),
+                }
+            # Sin avance: parar en vez de repetir la misma página.
+            if new_cur == cur:
+                break
+            cur = new_cur
         return total
 
     # ------------------------------------------------------------------ #
@@ -609,6 +667,12 @@ class Catalog:
 
     def max_player_updated(self):
         return self._scalar("SELECT MAX(updated_at) FROM PlayerEntity") or "1970-01-01"
+
+    def max_anime_id(self):
+        return self._scalar("SELECT MAX(id) FROM AnimeEntity") or 0
+
+    def max_player_id(self):
+        return self._scalar("SELECT MAX(id) FROM PlayerEntity") or 0
 
     # ------------------------------------------------------------------ #
     # consultas de catálogo (misma semántica que la app)
@@ -748,18 +812,10 @@ class Catalog:
     def build_player_url(self, player):
         """URL de página real de reproducción (igual que la app).
 
-        Delega en extractors (dominio canónico + inversión del enlace);
-        devuelve "" si el enlace es kp2: (ofuscado, sin página construible)
-        o si el servidor no tiene embed utilizable."""
-        link = (player.get("link") or "").strip()
-        if not link or link.startswith("kp2:") or link.startswith("kce1."):
-            return ""
-        try:
-            return extractors.embed_page_url(
-                extractors.canonical_embed(player.get("server_name"),
-                                           player.get("embed")), link)
-        except extractors.ResolveError:
-            return ""
+        Delega en extractors: descifra el embed `kce1.` si hace falta,
+        decodifica el enlace `kp2:` si lo hay (los planos van revertidos);
+        devuelve "" si no se puede construir la página."""
+        return extractors.page_url_for(player)
 
     def genres(self):
         counts = {}

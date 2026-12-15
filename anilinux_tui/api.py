@@ -163,20 +163,27 @@ class KawaiiApi:
             "lei": str(int(lei)), "laua": str(laua), "lpua": str(lpua),
         })
 
-    def sync_v2(self, lei, laua, lpua, token=None):
-        """Sync del backend actual de la app (apiv2): mismo DTO y cursores
-        que la v4, pero con el catálogo al día (la v4 ya no lo sirve).
-
-        Sin la prueba nativa válida (`catalogSyncProofV30` de
-        libprotection.so) el servidor devuelve los enlaces como
-        `kce1.decoy-*`; los metadatos (animes/episodios) sí son reales.
+    def sync_v2(self, lei, laua, lpua, token=None, lai=0, lpi=0, leua=None):
+        """Sync del backend actual (apiv2) con el protocolo de la app de
+        escritorio: cabeceras `X-Kawaii-Catalog-Format: 2` y
+        `X-Kawaii-Catalog-Platform: linux`, y cursores
+        lei/laua/lai/lpua/lpi (enteros y fechas), como hace
+        DesktopCatalogRequestSecurity + KawaiiApiService.sync de la app
+        oficial.  Así el servidor entrega el catálogo real protegido
+        (players `kp2:`, embeds `kce1.c2_…` descifrables con la clave
+        empaquetada) en vez de los señuelos `kce1.decoy-*` que devuelve
+        sin esas cabeceras.  La respuesta trae el siguiente cursor en `c`.
         Funciona con y sin token."""
-        return self._call("POST", "/sync", body={
-            "lei": str(int(lei)), "laua": str(laua), "lpua": str(lpua),
-        }, token=token, base=config.BASE_V2_URL, extra_headers={
-            "X-Kawaii-Catalog-Platform": "android",
-            "X-Kawaii-Catalog-Format": "json",
-            "X-Kawaii-Native-Catalog": "native-proof-v2",
+        body = {
+            "lei": int(lei), "laua": str(laua), "lai": int(lai),
+            "lpua": str(lpua), "lpi": int(lpi),
+        }
+        if leua:
+            body["leua"] = str(leua)
+        return self._call("POST", "/sync", body=body,
+                          token=token, base=config.BASE_V2_URL, extra_headers={
+            "X-Kawaii-Catalog-Format": "2",
+            "X-Kawaii-Catalog-Platform": "linux",
         })
 
     # ------------------------------------------------------------------ #

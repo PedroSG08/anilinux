@@ -1066,10 +1066,22 @@ class App:
                 if res is None:
                     errors.append(f"{srv}: {err}")
                     continue
-                url, referer = res
+                url, referer = res[0], res[1]
+                headers = res[2] if len(res) > 2 else {}
                 played = True
+                self._last_play_failed = False
+                self._last_play_rc = 0
                 nxt = self.play_in_window(url, referer, anime, ep, lang,
-                                          start_ms=start_ms)
+                                          start_ms=start_ms, headers=headers)
+                if getattr(self, "_last_play_failed", False) and not nxt:
+                    # mpv no pudo con este enlace (p. ej. código 2: URL
+                    # caducada o rechazada): se resuelve el siguiente
+                    # servidor en vez de rendirse en el primero.
+                    errors.append(
+                        f"{srv}: mpv no pudo reproducirlo "
+                        f"(código {getattr(self, '_last_play_rc', 2)})")
+                    played = False
+                    continue
                 if nxt:
                     # Siguiente/anterior pedido desde el reproductor:
                     # iterar (sin recursión) con el episodio nuevo.
@@ -1131,7 +1143,8 @@ class App:
                        C.RESET)
         self.scr.flush()
 
-    def play_in_window(self, url, referer, anime, ep, lang, start_ms=0):
+    def play_in_window(self, url, referer, anime, ep, lang, start_ms=0,
+                       headers=None):
         """Reproduce el episodio con mpv buscando la mejor calidad.
 
         1. En kitty: vídeo dibujado en esta terminal (--vo=kitty, nítido),
@@ -1182,7 +1195,8 @@ class App:
             try:
                 rc, act, pos, dur = self._run_mpv(
                     url, referer, prev_ep, next_ep, title,
-                    start_ms=start_ms, progress_cb=on_progress)
+                    start_ms=start_ms, progress_cb=on_progress,
+                    headers=headers)
             finally:
                 # limpia restos de vídeo en la pantalla de la TUI
                 self.scr.write("\x1b[?25l\x1b[2J\x1b[H")
@@ -1192,7 +1206,8 @@ class App:
             try:
                 rc, act, pos, dur = self._run_mpv(
                     url, referer, prev_ep, next_ep, title,
-                    start_ms=start_ms, progress_cb=on_progress)
+                    start_ms=start_ms, progress_cb=on_progress,
+                    headers=headers)
             finally:
                 self.scr.enter()
 
@@ -1242,9 +1257,11 @@ class App:
         else:
             self._save_playback_progress(anime, ep, pos_ms, dur_ms,
                                          sync_now=True)
-            self.alert(f"mpv terminó con error (código {rc}).\n\n"
-                       "El enlace puede haber caducado; vuelve a intentarlo.",
-                       title="Reproducir")
+            # No alertar aquí: play_episode anota el fallo y prueba el
+            # siguiente servidor (el enlace resuelto puede haber
+            # caducado entre la resolución y la apertura de mpv).
+            self._last_play_failed = True
+            self._last_play_rc = rc
 
     @staticmethod
     def _play_via():
@@ -1587,7 +1604,7 @@ class App:
         return None
 
     def _run_mpv(self, url, referer, prev_ep=None, next_ep=None, title="",
-                 start_ms=0, progress_cb=None):
+                 start_ms=0, progress_cb=None, headers=None):
         """Lanza mpv, dibuja la mini-UI y despacha teclado/ratón por IPC.
 
         Devuelve (rc, acción, posición_s, duración_s): acción None (salida
@@ -1629,8 +1646,19 @@ class App:
         argv = ["mpv"] + vo_args + [
                     "--hls-bitrate=max", "--msg-level=all=error",
                     "--input-terminal=no", "--input-ipc-server=" + ipc_path,
+                    "--no-ytdl",
                     "--referrer=" + (referer or ""),
                     "--user-agent=" + extractors.IOS_UA]
+        # Cabeceras extra que exige el CDN de ese servidor (p. ej. Épsilon
+        # rechaza el m3u8 sin Accept-Language); van por servidor, no en
+        # todas las peticiones, porque otros CDN las toleran pero no las
+        # necesitan.  Ojo: --no-ytdl evita que el hook de yt-dlp queme el
+        # token firmado de un solo uso (Gamma/VOE daba código 2), y en
+        # --http-header-fields las comas se escapan (\,) o mpv parte el
+        # valor en cabeceras falsas.
+        for _hk, _hv in (headers or {}).items():
+            _hv = str(_hv).replace("\\", "\\\\").replace(",", "\\,")
+            argv.append("--http-header-fields=%s: %s" % (_hk, _hv))
         if start_ms and int(start_ms) > 1000:
             argv.append("--start=%.3f" % (float(start_ms) / 1000.0))
         argv.append(url)
