@@ -63,11 +63,25 @@ def _replay(api, db, session, deadline=None):
     el servidor aceptó y que ya no deben volver a encolarse.
     """
     pending = db.pending_sync(session.user_id)
+    # El servidor guarda UN progreso por anime (el ultimo): de varias
+    # ops progress encoladas para el mismo anime solo se envia la mas
+    # reciente; las demas se descartan de la cola (la fila local queda).
+    _keep = {}
+    for row in pending:
+        if row["op"] == "progress":
+            key = (row["updated_at"] or "", row["id"])
+            prev = _keep.get(row["anime_id"])
+            if prev is None or key > prev[0]:
+                _keep[row["anime_id"]] = (key, row["id"])
+    _keep_ids = {v[1] for v in _keep.values()}
     done, sent = [], []
     for row in pending:
         if deadline is not None and time.monotonic() >= deadline:
             break
         op = row["op"]
+        if op == "progress" and row["id"] not in _keep_ids:
+            done.append(row["id"])   # superada por otra mas nueva del anime
+            continue
         try:
             if op in _SIMPLE_OPS:
                 # Con el timestamp original: una op offline antigua no
@@ -157,6 +171,15 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                                   updated_at=ua, _commit=False)
 
         server_progress = {it["eid"]: it for it in lists["progress"] if it["eid"]}
+        # El servidor solo conserva el ultimo progreso por anime: al
+        # reencolar solo puede subir el episodio local mas reciente de
+        # cada anime (el resto queda en local para Continuar viendo).
+        latest_by_anime = {}
+        for _eid2, _r2 in local_progress.items():
+            _key = (_norm_ts(_r2.get("updated_at")), _eid2)
+            _cur = latest_by_anime.get(_r2["anime_id"])
+            if _cur is None or _key > _cur[0]:
+                latest_by_anime[_r2["anime_id"]] = (_key, _eid2)
         for eid, row in local_progress.items():
             if row["anime_id"] in sent_del_progress:
                 # delete_progress ya enviado: no restaurar ese anime.
@@ -165,6 +188,13 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                                   anime_id=row["anime_id"], _commit=False)
                 continue
             srv = server_progress.get(eid)
+            if srv and srv.get("pos") == row["position_ms"] and \
+                    srv.get("dur") == row["duration_ms"] and \
+                    bool(srv.get("c")) == bool(row["completed"]):
+                # Contenido identico en el servidor: nada que restaurar
+                # ni reencolar (el servidor ignora nuestro ua y conserva
+                # el suyo, lo que antes creaba un bucle de reencolado).
+                continue
             newer = (not srv or
                      _norm_ts(row.get("updated_at")) > _norm_ts(srv.get("ua")))
             if not newer and eid not in pending_progress:
@@ -174,7 +204,8 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                             bool(row["completed"]),
                             updated_at=row["updated_at"], _commit=False)
             if (session.token and eid not in pending_progress and
-                    eid not in sent_progress):
+                    eid not in sent_progress and
+                    eid == latest_by_anime[row["anime_id"]][1]):
                 db.queue_sync("progress", uid, episode_id=eid,
                               anime_id=row["anime_id"],
                               episode_number=row["episode_number"],
@@ -199,12 +230,14 @@ def sync(api, db, session, deadline=None):
         return "no_session", "sin sesión iniciada"
 
     # 1) Perfil: refresca nombre, puntos y estado de la cuenta.
+    # No fatal: si get_user falla (timeout puntual), el replay y las
+    # listas se intentan igualmente con el token guardado.
     try:
         fresh = parse_user(api.get_user(session.token))
-    except (ApiError, OSError) as exc:
-        return "failed", "perfil: " + str(exc)
-    if fresh.get("id"):
-        session.update_user(fresh)
+        if fresh.get("id"):
+            session.update_user(fresh)
+    except (ApiError, OSError):
+        pass
 
     uid = session.user_id
 

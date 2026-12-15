@@ -109,6 +109,8 @@ DEFAULT_SETTINGS = {
     "last_language": "0",      # idioma preferido para reproducir
     "auto_update": True,       # actualizar el programa desde origin/main
     "auto_update_catalog": True,  # APK nuevo en GitHub → fusionar catálogo
+    "auto_rebuild_catalog": True,  # reconstrucción completa (API) al arrancar
+    "auto_rebuild_catalog_days": 7,  # ... como mucho una vez cada N dias
     "auto_sync_lists": True,   # sincronizar cuenta y listas al arrancar
 }
 

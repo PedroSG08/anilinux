@@ -428,8 +428,12 @@ class Catalog:
             if not target_done:
                 complete = False
         total = self.count_animes()
-        if total > 0 and complete:
-            self.set_meta("bootstrap_done", "1")
+        if complete:
+            # Marca de la ultima reconstruccion completa (para la
+            # automatica al arrancar); bootstrap_done solo con datos.
+            self.set_meta("last_bootstrap", str(int(time.time())))
+            if total > 0:
+                self.set_meta("bootstrap_done", "1")
         return total
 
     # ------------------------------------------------------------------ #

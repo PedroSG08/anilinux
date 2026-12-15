@@ -159,6 +159,22 @@ Terminal se actualiza solo, sin tener que recordar `--update`:
   define `ANILINUX_NO_CATALOG_UPDATE=1` (esto último también desactiva el
   refresco automático al reproducir).
 
+Al arrancar se aplican además, sin tocar los menús de Ajustes/Perfil:
+
+* La sincronización incremental del catálogo (salvo `incremental_sync:
+  false` o `--no-sync`).
+* La **reconstrucción completa** desde el API, como mucho una vez cada
+  `auto_rebuild_catalog_days` días (7 por defecto; desactívala con
+  `auto_rebuild_catalog: false`).  Es la misma operación que el botón
+  manual, que sigue disponible para forzarla al momento.
+* Si hay sesión guardada, la sincronización de la cuenta: perfil, reintento
+  de cambios no confirmados (listas y progreso) y descarga de las listas
+  del servidor.  El progreso parcial se sube también al salir del
+  reproductor, no solo al reabrir.  Ojo: el servidor guarda **un solo
+  progreso por anime** (el episodio más reciente); en local se conservan
+  todos los episodios para «Continuar viendo», pero al servidor solo sube
+  el último de cada anime.
+
 Nota sobre los enlaces `kp2:`: el APK trae los enlaces de servidor ofuscados
 por la librería nativa de la app oficial.  Los IDs planos reproducibles de
 Delta/Épsilon llegan con la sincronización del API; mientras un episodio muy

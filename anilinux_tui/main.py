@@ -268,6 +268,26 @@ def _try_import(db, apk):
     return db.count_animes() > 0
 
 
+def _rebuild_due(db, settings):
+    """¿Toca la reconstruccion completa automatica al arrancar?
+
+    Respeta ``auto_rebuild_catalog`` y el intervalo en dias; sin marca
+    previa se considera que toca (primera vez tras actualizar)."""
+    if not settings.get("auto_rebuild_catalog", True):
+        return False
+    try:
+        days = int(settings.get("auto_rebuild_catalog_days", 7))
+    except (TypeError, ValueError):
+        days = 7
+    if days <= 0:
+        return False
+    try:
+        last = int(db.get_meta("last_bootstrap") or 0)
+    except (TypeError, ValueError):
+        last = 0
+    return time.time() - last >= days * 86400
+
+
 def _merge_apk(db, apk):
     """Fusiona un APK nuevo sin tocar listas, progreso ni descargas."""
     players, animes, total = db.import_from_apk_merge(apk)
@@ -446,6 +466,29 @@ def main(argv=None):
                     ValueError) as exc:
                 # Cualquier fallo aquí se usa el catálogo local tal cual.
                 log(f"[sync] Aviso: {exc} (se usa el catálogo local)")
+
+        # --- reconstruccion completa automatica (API), como mucho semanal -
+        # Es la misma operacion que Ajustes -> Reconstruir catalogo completo,
+        # pero sin tener que ejecutarla a mano: toca cuando paso el
+        # intervalo desde la ultima (o con --bootstrap).  Nunca impide abrir.
+        if catalog_ready and not args.no_sync and \
+                (args.bootstrap or _rebuild_due(db, settings)):
+            log("[catálogo] Reconstrucción completa automática desde "
+                "el API…")
+            try:
+                db.bootstrap_from_api(
+                    api_mod.KawaiiApi(timeout=10, retries=2),
+                    progress=lambda t, i: log(
+                        f"[catálogo] {t}: hasta id {i}"))
+                db.set_meta("last_sync",
+                            time.strftime("%Y-%m-%d %H:%M:%S"))
+                log(f"[catálogo] Reconstrucción lista: "
+                    f"{db.count_animes()} animes, "
+                    f"{db.count_episodes()} episodios.")
+            except (api_mod.ApiError, OSError, sqlite3.Error,
+                    ValueError) as exc:
+                log(f"[catálogo] Aviso: la reconstrucción falló ({exc}); "
+                    "se conserva el catálogo actual.")
 
         # --- cuenta y listas del usuario (solo si hay sesión guardada) ----
         # Se hace antes de entrar en la TUI para no interferir con la pantalla.

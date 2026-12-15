@@ -1195,19 +1195,22 @@ class App:
             if finished:
                 self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             else:
-                self._save_playback_progress(anime, ep, pos_ms, dur_ms)
+                self._save_playback_progress(anime, ep, pos_ms, dur_ms,
+                                             sync_now=True)
             return next_ep      # el llamador itera (sin recursión)
         if act == "prev" and prev_ep:
             if finished:
                 self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             else:
-                self._save_playback_progress(anime, ep, pos_ms, dur_ms)
+                self._save_playback_progress(anime, ep, pos_ms, dur_ms,
+                                             sync_now=True)
             return prev_ep
         if act == "back":
             if finished:
                 self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             else:
-                self._save_playback_progress(anime, ep, pos_ms, dur_ms)
+                self._save_playback_progress(anime, ep, pos_ms, dur_ms,
+                                             sync_now=True)
             self.flash("Lista de capítulos.", "info")
             return None
         if rc is None:
@@ -1216,11 +1219,13 @@ class App:
             self.mark_episode_viewed(anime, ep, pos_ms, dur_ms)
             self.flash("Reproducción finalizada.", "info")
         elif rc == 0:
-            self._save_playback_progress(anime, ep, pos_ms, dur_ms)
+            self._save_playback_progress(anime, ep, pos_ms, dur_ms,
+                                         sync_now=True)
             self.flash("Progreso guardado. Puedes continuar cuando quieras.",
                        "info")
         else:
-            self._save_playback_progress(anime, ep, pos_ms, dur_ms)
+            self._save_playback_progress(anime, ep, pos_ms, dur_ms,
+                                         sync_now=True)
             self.alert(f"mpv terminó con error (código {rc}).\n\n"
                        "El enlace puede haber caducado; vuelve a intentarlo.",
                        title="Reproducir")
@@ -1986,8 +1991,13 @@ class App:
         m, s = divmod(rem, 60)
         return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
 
-    def _save_playback_progress(self, anime, ep, position_ms, duration_ms):
-        """Guarda un avance parcial (para Inicio → Continuar viendo)."""
+    def _save_playback_progress(self, anime, ep, position_ms, duration_ms,
+                                sync_now=False):
+        """Guarda un avance parcial (para Inicio → Continuar viendo).
+
+        Con ``sync_now`` (al salir del reproductor) se intenta subirlo al
+        servidor en el acto y solo se encola si falla; sin el, durante la
+        reproducción, queda encolado para el próximo arranque."""
         uid = self.session.user_id
         pos = max(0, int(position_ms or 0))
         dur = max(0, int(duration_ms or 0))
@@ -1998,13 +2008,23 @@ class App:
             dur = int(prev.get("duration_ms") or 0)
         self.db.put_progress(uid, ep["id"], anime["id"], ep["number"],
                              pos, dur, completed=False)
-        # Se sube al servidor en la próxima sincronización (al abrir).
-        if self.session.token:
-            self.db.queue_sync("progress", uid, episode_id=ep["id"],
-                               anime_id=anime["id"],
-                               episode_number=ep["number"],
-                               position_ms=pos, duration_ms=dur,
-                               completed=False)
+        if not self.session.token:
+            return
+        if sync_now:
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                self.api.update_progress(self.session.token, ep["id"],
+                                         anime["id"], ep["number"],
+                                         pos, dur, False, now)
+                self.db.discard_pending_progress(uid, ep["id"])
+                return
+            except (ApiError, NetworkError):
+                pass            # cae a la cola, como siempre
+        self.db.queue_sync("progress", uid, episode_id=ep["id"],
+                           anime_id=anime["id"],
+                           episode_number=ep["number"],
+                           position_ms=pos, duration_ms=dur,
+                           completed=False)
 
     def mark_episode_viewed(self, anime, ep, position_ms=None,
                             duration_ms=None):
@@ -2471,7 +2491,7 @@ class App:
             y, x, h, w = self.draw_base("ajustes", "Ajustes", HINT_BACK)
             items = [
                 ("⟳ Sincronizar catálogo (incremental)", None),
-                ("⬇ Reconstruir catálogo completo (API)", C.WARN),
+                ("⬇ Reconstruir catálogo completo (API, auto semanal)", C.WARN),
                 ("⟳ Sincronizar mis listas",
                  None if self.session.is_logged else C.FG_DIM),
                 ("📊 Estado del catálogo", None),
