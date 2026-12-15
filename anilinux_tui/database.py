@@ -808,15 +808,27 @@ class Catalog:
             "FROM WatchProgressEntity p INNER JOIN AnimeEntity a ON a.id = p.anime_id "
             "WHERE p.user_id = ? ORDER BY p.updated_at DESC LIMIT ?", (int(user_id), limit))
 
+    def episode_exists(self, episode_id):
+        """True si el episodio esta en el catalogo local."""
+        return bool(self._scalar(
+            "SELECT COUNT(*) FROM EpisodeEntity WHERE id = ?",
+            (int(episode_id),)))
+
     def continue_rows(self, user_id, limit=80, min_position_ms=20000):
         """Capítulos empezados y no terminados, del más reciente al más antiguo.
 
         Se excluyen los que ya están al 95 % o a menos de 15 s del final,
-        aunque el servidor todavía los tenga como no completados."""
+        aunque el servidor todavía los tenga como no completados.
+        ``has_episode`` marca si el episodio existe en el catalogo local:
+        el progreso puede venir de otro dispositivo con un catalogo mas
+        nuevo (la fila se conserva y se muestra marcada, no reproducible
+        aqui hasta que el catalogo local lo incluya)."""
         return self._rows(
             "SELECT p.anime_id, p.episode_id, p.episode_number, p.position_ms, "
             "p.duration_ms, p.completed, p.updated_at, "
-            "a.name AS anime_name, a.type AS anime_type "
+            "a.name AS anime_name, a.type AS anime_type, "
+            "EXISTS (SELECT 1 FROM EpisodeEntity e WHERE e.id = p.episode_id) "
+            "AS has_episode "
             "FROM WatchProgressEntity p "
             "INNER JOIN AnimeEntity a ON a.id = p.anime_id "
             "WHERE p.user_id = ? AND p.completed = 0 AND p.position_ms > ? "

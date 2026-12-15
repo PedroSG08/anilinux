@@ -969,12 +969,28 @@ class App:
 
         start_ms > 0 reanuda el capítulo en esa posición (Inicio → Continuar
         viendo)."""
-        langs = self.db.languages_for_episode(ep["id"])
+        _exists = getattr(self.db, "episode_exists", None)
+        missing = bool(_exists) and not _exists(ep["id"])
+        langs = [] if missing else self.db.languages_for_episode(ep["id"])
         refresh_st = ""
         if not langs:
             refresh_st = self._try_refresh_catalog(ep)
             if refresh_st in ("updated", "current"):
-                langs = self.db.languages_for_episode(ep["id"])
+                missing = bool(_exists) and not _exists(ep["id"])
+                langs = ([] if missing else
+                         self.db.languages_for_episode(ep["id"]))
+        if missing:
+            # El progreso viene de otro dispositivo con un catálogo más
+            # nuevo que el APK/API de aquí: el episodio no existe aun en
+            # esta instalacion.  La fila se conserva en Continuar viendo
+            # y sera reproducible en cuanto el catalogo lo incluya.
+            self.alert(
+                "Este episodio aún no está en el catálogo de esta "
+                "instalación.\n\n"
+                "Tu progreso viene de otro dispositivo y se conserva: "
+                "cuando el catálogo local lo incluya, podrás seguirlo "
+                "aquí en el mismo punto.", title="Reproducir")
+            return
         if not langs:
             if refresh_st in ("failed", "unavailable"):
                 detalle = ("No se pudo comprobar ahora si hay una versión "
@@ -2175,15 +2191,16 @@ class App:
         ep = "?" if ep is None else str(ep)
         pos = max(0, int(row.get("position_ms") or 0))
         dur = max(0, int(row.get("duration_ms") or 0))
+        suffix = "" if row.get("has_episode", 1) else " · en otro dispositivo"
         if dur > 0:
             pct = max(0, min(100, int(pos * 100 / dur)))
             filled = max(0, min(10, pct // 10))
             bar = "▰" * filled + "▱" * (10 - filled)
             left = self._fmt_time((dur - pos) / 1000.0)
-            return "%s — Ep %s  %s %3d%% · quedan %s" % (
-                name, ep, bar, pct, left)
-        return "%s — Ep %s  %s vistos" % (
-            name, ep, self._fmt_time(pos / 1000.0))
+            return "%s — Ep %s  %s %3d%% · quedan %s%s" % (
+                name, ep, bar, pct, left, suffix)
+        return "%s — Ep %s  %s vistos%s" % (
+            name, ep, self._fmt_time(pos / 1000.0), suffix)
 
     def scr_continuar(self):
         """Capítulos a medias, listos para reanudar en su última posición."""
