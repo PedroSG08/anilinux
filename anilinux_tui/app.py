@@ -2456,12 +2456,12 @@ class App:
         if password != password2:
             self.alert("Las contraseñas no coinciden.", title="Registro")
             return
-        if len(password) < 6:
-            self.alert("La contraseña debe tener al menos 6 caracteres.", title="Registro")
+        if len(password) < 7:
+            self.alert("La contraseña debe tener al menos 7 caracteres.", title="Registro")
             return
         self.flash("Creando cuenta…")
         try:
-            resp = self.api.register(name, email, password)
+            resp = self.api.register(name, email, password, password2)
         except (ApiError, NetworkError) as exc:
             self.alert(str(exc), title="No se pudo crear la cuenta")
             return
@@ -2493,8 +2493,8 @@ class App:
         new = self.input_box("Recuperar contraseña", "Contraseña nueva:", password=True)
         if new is None:
             return
-        if len(new) < 6:
-            self.alert("La contraseña debe tener al menos 6 caracteres.",
+        if len(new) < 7:
+            self.alert("La contraseña debe tener al menos 7 caracteres.",
                        title="Recuperar")
             return
         self.flash("Restaurando contraseña…")
@@ -2642,12 +2642,12 @@ class App:
             "AniLinux Terminal — cliente de terminal para Kawaii Animes.",
             "",
             "Programa nativo para GNU/Linux escrito en Python 3 (sin",
-            "dependencias externas). Reimplementa el protocolo del API v4",
-            "que usa la app Android: catálogo con sync incremental y",
+            "dependencias externas). Reimplementa el protocolo del API",
+            "que usa la app oficial: catálogo con sync incremental y",
             "cuentas de usuario (login/registro/listas/progreso).",
             "",
             f"Versión: {config.APP_VERSION}",
-            f"API:     {config.BASE_URL}",
+            f"API:     {config.BASE_V2_URL}",
             f"Datos:   {config.DATA_DIR}",
             f"Config:  {config.CONFIG_DIR}",
         ]

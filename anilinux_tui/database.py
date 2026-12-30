@@ -1011,7 +1011,7 @@ class Catalog:
     # sincronización de listas del servidor
     # ------------------------------------------------------------------ #
     def merge_server_lists(self, user_id, lists):
-        """Aplica GET /auth/lists/all a las tablas locales del usuario.
+        """Aplica GET /me/library a las tablas locales del usuario.
 
         Todo va en una sola transacción: si algo falla a mitad se hace
         rollback y las listas locales quedan como estaban (nada de

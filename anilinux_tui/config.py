@@ -7,12 +7,14 @@ import os
 APP_NAME = "AniLinux Terminal"
 APP_VERSION = "1.0.0"
 
-# API pública de Kawaii Animes (mismo protocolo que usa la app Android)
+# API v4 heredada: solo se usa como último recurso para el catálogo
+# (bulk-sync/sync v4); las cuentas y listas ya no viven aquí.
 BASE_URL = "https://api.kawaiianimes.app/api/v4"
-# Backend actual de la app 2.1.x: su /sync trae el catalogo al dia (la v4
-# ya solo devuelve servidores).  Con las cabeceras de la app de escritorio
-# (Format 2 / Platform linux) los enlaces llegan protegidos pero reales
-# (kp2: / kce1.c2_…); ver extractors.decode_kp2/decrypt_embed.
+# Backend actual de la app oficial (2.1.x): catálogo, cuentas, listas y
+# progreso.  Su /sync trae el catálogo al día con las cabeceras de la app
+# de escritorio (Format 2 / Platform linux), y los enlaces llegan
+# protegidos pero reales (kp2: / kce1.c2_…); ver extractors.decode_kp2.
+# Cuentas: /me, /me/library, /me/lists/..., /me/progress, /auth/...
 BASE_V2_URL = "https://apiv2.kawaiianimes.app/api"
 USER_AGENT = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
@@ -35,6 +37,7 @@ CONFIG_DIR = _env("ANILINUX_CONFIG_DIR", "KAWAII_CONFIG_DIR") \
 DB_PATH = os.path.join(DATA_DIR, "catalog.db")
 SESSION_PATH = os.path.join(CONFIG_DIR, "session.json")
 SETTINGS_PATH = os.path.join(CONFIG_DIR, "settings.json")
+DEVICE_ID_PATH = os.path.join(CONFIG_DIR, "device_id")
 
 # directorios usados por versiones antiguas (se migran al primer arranque)
 _OLD_DIRS = {
@@ -81,6 +84,39 @@ def ensure_dirs():
     os.makedirs(DATA_DIR, exist_ok=True)
     # La config guarda el token de sesión: directorio solo para el dueño.
     os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
+
+def get_device_id():
+    """Identificador estable de este equipo para /auth/login y /register.
+
+    El backend actual exige ``device_id`` (>= 16 caracteres), ``device_name``
+    y ``platform``.  Se guarda en config con permisos 0600 para no parecer
+    un dispositivo nuevo en cada inicio de sesión."""
+    try:
+        with open(DEVICE_ID_PATH, "r", encoding="utf-8") as f:
+            value = f.read().strip()
+        if len(value) >= 16:
+            return value
+    except OSError:
+        pass
+    value = os.urandom(16).hex()
+    try:
+        ensure_dirs()
+        directory = os.path.dirname(DEVICE_ID_PATH) or "."
+        tmp = os.path.join(directory, ".device-%d.tmp" % os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(value + "\n")
+            os.replace(tmp, DEVICE_ID_PATH)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+    return value
 
 def find_apk():
     """Busca el APK en rutas habituales o en las variables ANILINUX_APK / KAWAII_APK.

@@ -46,13 +46,24 @@ _LIST_GROUPS = (("f", "favorites"), ("w", "watching"),
 
 
 def _valid_lists_payload(payload):
-    """Solo se acepta una respuesta con las cinco colecciones presentes.
+    """Solo se acepta una instantánea completa de listas y progreso.
 
     ``merge_server_lists`` reemplaza las tablas del usuario: una
     respuesta vacía o parcial no debe borrar listas locales enteras.
-    Se exige al menos una clave por grupo (corta o larga)."""
+    Backend actual: ``data.lists`` y ``data.progress`` deben ser listas.
+    Formato legado: al menos una clave por grupo (corta o larga)."""
     if not isinstance(payload, dict) or payload.get("s") is False:
         return False
+    if payload.get("errors"):
+        return False
+    data = payload.get("data")
+    if isinstance(data, dict):
+        if (isinstance(data.get("lists"), list) and
+                isinstance(data.get("progress"), list)):
+            return True
+        if any(k in data for k in ("lists", "progress", "generation",
+                                   "revision", "changes_cursor")):
+            return False
     return all(any(k in payload for k in group) for group in _LIST_GROUPS)
 
 
@@ -63,25 +74,14 @@ def _replay(api, db, session, deadline=None):
     el servidor aceptó y que ya no deben volver a encolarse.
     """
     pending = db.pending_sync(session.user_id)
-    # El servidor guarda UN progreso por anime (el ultimo): de varias
-    # ops progress encoladas para el mismo anime solo se envia la mas
-    # reciente; las demas se descartan de la cola (la fila local queda).
-    _keep = {}
-    for row in pending:
-        if row["op"] == "progress":
-            key = (row["updated_at"] or "", row["id"])
-            prev = _keep.get(row["anime_id"])
-            if prev is None or key > prev[0]:
-                _keep[row["anime_id"]] = (key, row["id"])
-    _keep_ids = {v[1] for v in _keep.values()}
+    # apiv2 guarda el progreso por episodio (la instantánea /me/library
+    # trae varios episodios del mismo anime), así que se envían todas las
+    # ops pendientes; queue_sync ya deduplica por episode_id.
     done, sent = [], []
     for row in pending:
         if deadline is not None and time.monotonic() >= deadline:
             break
         op = row["op"]
-        if op == "progress" and row["id"] not in _keep_ids:
-            done.append(row["id"])   # superada por otra mas nueva del anime
-            continue
         try:
             if op in _SIMPLE_OPS:
                 # Con el timestamp original: una op offline antigua no
@@ -133,6 +133,8 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                    if tt == t and v == "remove"} for t in _OP_TABLE.values()}
     pending_progress = {r["episode_id"] for r in pending
                         if r["op"] == "progress"}
+    pending_progress_animes = {r["anime_id"] for r in pending
+                               if r["op"] == "progress"}
     sent_adds = {(r["table_name"] or _OP_TABLE.get(r["op"], ""), r["anime_id"])
                  for r in sent if r["op"].startswith("add_")}
     sent_removes = {((r["table_name"] or _OP_TABLE.get(r["op"], "")),
@@ -171,21 +173,23 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                                   updated_at=ua, _commit=False)
 
         server_progress = {it["eid"]: it for it in lists["progress"] if it["eid"]}
-        # El servidor solo conserva el ultimo progreso por anime: al
-        # reencolar solo puede subir el episodio local mas reciente de
-        # cada anime (el resto queda en local para Continuar viendo).
-        latest_by_anime = {}
-        for _eid2, _r2 in local_progress.items():
-            _key = (_norm_ts(_r2.get("updated_at")), _eid2)
-            _cur = latest_by_anime.get(_r2["anime_id"])
-            if _cur is None or _key > _cur[0]:
-                latest_by_anime[_r2["anime_id"]] = (_key, _eid2)
+        # Eliminaciones confirmadas por el servidor (como hace la app
+        # oficial): no resucitar progreso borrado salvo que haya un
+        # cambio local pendiente de subir para ese anime/episodio.
+        deleted_animes = set(lists.get("progress_deleted") or ())
+        deleted_eps = set(lists.get("progress_deleted_episodes") or ())
+        # apiv2 conserva el progreso por episodio: se restaura y reencola
+        # cada episodio local que sea más reciente o falte en el servidor.
         for eid, row in local_progress.items():
             if row["anime_id"] in sent_del_progress:
                 # delete_progress ya enviado: no restaurar ese anime.
                 if session.token:
                     db.queue_sync("delete_progress", uid,
                                   anime_id=row["anime_id"], _commit=False)
+                continue
+            if ((row["anime_id"] in deleted_animes and
+                 row["anime_id"] not in pending_progress_animes) or
+                    (eid in deleted_eps and eid not in pending_progress)):
                 continue
             srv = server_progress.get(eid)
             if srv and srv.get("pos") == row["position_ms"] and \
@@ -204,8 +208,7 @@ def _restore_local(db, session, lists, local_lists, local_progress,
                             bool(row["completed"]),
                             updated_at=row["updated_at"], _commit=False)
             if (session.token and eid not in pending_progress and
-                    eid not in sent_progress and
-                    eid == latest_by_anime[row["anime_id"]][1]):
+                    eid not in sent_progress):
                 db.queue_sync("progress", uid, episode_id=eid,
                               anime_id=row["anime_id"],
                               episode_number=row["episode_number"],
@@ -275,7 +278,7 @@ def sync(api, db, session, deadline=None):
         len(lists["progress"])))
     if replayed:
         detail += " · %d/%d pendientes enviados" % (replayed, total_pending)
-    left = len(pending)
+    left = len(db.pending_sync(uid))
     if left:
         detail += " · %d pendientes" % left
     return "synced", detail
