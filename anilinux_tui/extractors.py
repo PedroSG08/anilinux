@@ -17,9 +17,10 @@ que es la que el servidor acepta sin prueba nativa):
     nunca deben pisar enlaces buenos ya conocidos.
   · Los enlaces antiguos (planos) están revertidos: la página real es
     {servidor.embed}e/{link invertido}.
-  · Delta/Byse (byseraguci.com): GET /api/videos/{id} + AES-256-GCM.
-  · Épsilon/Lulu (lplaygo.com): página XUpload con JS empaquetado.
-  · Gamma/VOE (allisonargueworker.com y espejos): la página trae un
+  · Delta/Byse (byseraguci.com): captcha PoW + atestación ECDSA P-256 +
+    playback AES-256-GCM.
+  · Épsilon/Lulu (luplaylu.com): página XUpload con JS empaquetado.
+  · Gamma/VOE (brittanytotalunder.com y espejos): la página trae un
     `<script type="application/json">` ofuscado (rot13 + máscaras +
     base64 + desplazamiento) cuyo JSON lleva el campo `source` (m3u8).
   · Alpha/StreamWish (masukestin.com): página XUpload empaquetada.
@@ -39,6 +40,7 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import socket
 import urllib.error
 import urllib.parse
@@ -415,15 +417,142 @@ def _byse_decrypt_playback(pb):
         raise ResolveError("el descifrado devolvió datos inesperados")
 
 
+# Atestación de dispositivo de Byse: el reproductor web genera una clave
+# ECDSA P-256 en el navegador, firma el nonce del reto y envía la clave
+# pública (JWK) junto a datos del cliente.  El servidor devuelve un token
+# que luego viaja como `fingerprint` en captcha/playback.  Se implementa en
+# Python puro (las curvas P-256 y la firma ECDSA son sencillas).
+_BYSE_ACCESS_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/142.0.0.0 Safari/537.36")
+_P256_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+_P256_A = _P256_P - 3
+_P256_G = (
+    0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296,
+    0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5,
+)
+_P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+
+
+def _p256_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P256_P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * x1 * x1 + _P256_A) * pow(2 * y1, -1, _P256_P) % _P256_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, _P256_P) % _P256_P
+    x3 = (lam * lam - x1 - x2) % _P256_P
+    y3 = (lam * (x1 - x3) - y1) % _P256_P
+    return x3, y3
+
+
+def _p256_mul(k, point=_P256_G):
+    result = None
+    addend = point
+    while k:
+        if k & 1:
+            result = _p256_add(result, addend)
+        addend = _p256_add(addend, addend)
+        k >>= 1
+    return result
+
+
+def _b64u_encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _byse_keypair():
+    private = secrets.randbelow(_P256_N - 1) + 1
+    x, y = _p256_mul(private)
+    jwk = {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": _b64u_encode(x.to_bytes(32, "big")),
+        "y": _b64u_encode(y.to_bytes(32, "big")),
+    }
+    return private, jwk
+
+
+def _byse_sign(private, message):
+    """Firma ECDSA P-256 (SHA-256) en formato crudo r||s, como WebCrypto."""
+    digest = int.from_bytes(hashlib.sha256(message).digest(), "big")
+    while True:
+        k = secrets.randbelow(_P256_N - 1) + 1
+        r = _p256_mul(k)[0] % _P256_N
+        if not r:
+            continue
+        s = pow(k, -1, _P256_N) * (digest + r * private) % _P256_N
+        if not s:
+            continue
+        if s > _P256_N // 2:
+            s = _P256_N - s
+        return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+
+
+def _byse_client():
+    ua = _BYSE_ACCESS_UA
+
+    def digest(text):
+        return _b64u_encode(hashlib.sha256(text.encode("utf-8")).digest())
+
+    return {
+        "user_agent": ua,
+        "architecture": "x86",
+        "bitness": "64",
+        "platform": "Linux",
+        "platform_version": "",
+        "model": "",
+        "ua_full_version": "142.0.0.0",
+        "brand_full_versions": [
+            {"brand": "Chromium", "version": "142.0.0.0"},
+            {"brand": "Google Chrome", "version": "142.0.0.0"},
+            {"brand": "Not_A Brand", "version": "24.0.0.0"},
+        ],
+        "pixel_ratio": 1,
+        "screen_width": 1920,
+        "screen_height": 1080,
+        "color_depth": 24,
+        "languages": ["es-ES", "es", "en"],
+        "timezone": "Europe/Madrid",
+        "hardware_concurrency": 8,
+        "device_memory": 8,
+        "touch_points": 0,
+        "webgl_vendor": "Google Inc. (Intel)",
+        "webgl_renderer": (
+            "ANGLE (Intel, Mesa Intel(R) UHD Graphics 620 (KBL GT2), "
+            "OpenGL 4.6 (Core Profile) Mesa 24.0.5)"),
+        "canvas_hash": digest("byse-access-canvas"),
+        "audio_hash": digest("byse-access-audio"),
+        "webgl_params_hash": digest("byse-access-webgl"),
+        "fonts_hash": digest("Arial,DejaVu Sans,Liberation Sans"),
+        "codecs_hash": digest("v:video/mp4=true|a:audio/mpeg=maybe"),
+        "media_devices": "ai1ao1vi0",
+        "pointer_type": "mouse",
+        "extra": {
+            "vendor": "Google Inc.",
+            "appVersion": ua.split(") ", 1)[-1],
+        },
+    }
+
+
 def resolve_byse(page_url):
-    """Byse (Delta): embed migrado a captcha PoW + playback cifrado.
+    """Byse (Delta): captcha PoW + atestación de dispositivo + playback cifrado.
 
     Flujo del reproductor web:
       GET  /api/videos/{id}/embed/settings
+      POST /api/videos/access/challenge           -> challenge_id, nonce
+      firmar nonce con ECDSA P-256 y POST /api/videos/access/attest
       POST /api/videos/{id}/embed/captcha         -> nonce, dificultad, token
       resolver nonce con el hash del reproductor (pow.py)
       POST /api/videos/{id}/embed/captcha/verify  -> token de captcha
-      POST /api/videos/{id}/embed/playback        con X-Captcha-Token
+      POST /api/videos/{id}/embed/playback        con fingerprint y
+                                                  X-Captcha-Token
       descifrar `playback` (AES-256-GCM, key_parts rotados por versión)
     """
     origin = origin_of(page_url)
@@ -435,8 +564,9 @@ def resolve_byse(page_url):
         raise ResolveError("URL de página inválida")
     api_base = origin + "/api/videos/" + urllib.parse.quote(video_id, safe="")
     headers = {
-        "User-Agent": IOS_UA,
-        "Accept": "application/json, text/plain, */*",
+        "User-Agent": _BYSE_ACCESS_UA,
+        # Debe ser */*: el nginx de Byse devuelve 403 si Accept incluye JSON.
+        "Accept": "*/*",
         "Accept-Language": ACCEPT_LANG,
         "Referer": page_url,
         "Origin": origin,
@@ -447,18 +577,17 @@ def resolve_byse(page_url):
         "Pragma": "no-cache",
     }
 
-    def api(path, payload=None, extra=None):
-        url = api_base + path
+    def send(url, payload=None, extra=None, method=None):
         h = dict(headers)
         if extra:
             h.update(extra)
         data = None
-        method = "GET"
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
             h["Content-Type"] = "application/json"
-            method = "POST"
-        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        method = method or ("POST" if payload is not None else "GET")
+        req = urllib.request.Request(url, data=data, headers=h,
+                                     method=method)
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                 status = r.status
@@ -478,7 +607,13 @@ def resolve_byse(page_url):
             obj = {}
         return status, obj
 
+    def api(path, payload=None, extra=None):
+        return send(api_base + path, payload, extra)
+
     def fail_status(status, obj=None, what="el servidor"):
+        if (isinstance(obj, dict) and
+                obj.get("error") == "automated access blocked"):
+            raise ResolveError("el servidor bloqueó el acceso automatizado")
         if status in (404, 410):
             raise ResolveError("el archivo ya no está disponible (HTTP %s)" %
                                status)
@@ -496,14 +631,59 @@ def resolve_byse(page_url):
     if isinstance(settings, dict) and settings.get("premium_only"):
         raise ResolveError("el vídeo requiere una cuenta premium en Delta")
 
-    def captcha_token():
-        status, ch = api("/embed/captcha", {})
+    def attest_fingerprint():
+        status, ch = send(origin + "/api/videos/access/challenge",
+                          method="POST")
+        if status in (404, 405):
+            # Servidor antiguo sin atestación de dispositivo.
+            return None
+        if status != 200:
+            fail_status(status, ch)
+        challenge_id = ch.get("challenge_id")
+        nonce = ch.get("nonce")
+        if not challenge_id or not nonce:
+            raise ResolveError("el servidor no entregó el reto de "
+                               "verificación del dispositivo")
+        private, public_jwk = _byse_keypair()
+        signature = _byse_sign(private, str(nonce).encode("utf-8"))
+        payload = {
+            "purpose": "watch",
+            "viewer_id": "",
+            "device_id": "",
+            "challenge_id": challenge_id,
+            "nonce": nonce,
+            "signature": _b64u_encode(signature),
+            "public_key": public_jwk,
+            "client": _byse_client(),
+            "storage": {},
+            "attributes": {"entropy": "high"},
+        }
+        status, att = send(origin + "/api/videos/access/attest", payload)
+        if status != 200:
+            fail_status(status, att)
+        token = att.get("token") if isinstance(att, dict) else None
+        if not token:
+            raise ResolveError("el servidor no pudo verificar el dispositivo "
+                               "de reproducción")
+        return {
+            "token": token,
+            "viewer_id": att.get("viewer_id") or "",
+            "device_id": att.get("device_id") or "",
+            "confidence": att.get("confidence", 0.5),
+        }
+
+    def captcha_token(fingerprint):
+        body = {"fingerprint": fingerprint} if fingerprint else {}
+        status, ch = api("/embed/captcha", body)
         if status != 200:
             fail_status(status, ch)
         nonce = ch.get("pow_nonce")
         pow_token = ch.get("pow_token")
         if not nonce or not pow_token:
             raise ResolveError("el servidor no entregó el desafío anti-bots")
+        if ch.get("picture") is True:
+            raise ResolveError("el servidor exige un captcha de imagen "
+                               "no soportado")
         try:
             difficulty = int(ch.get("pow_difficulty") or 0)
         except (TypeError, ValueError):
@@ -513,10 +693,13 @@ def resolve_byse(page_url):
         except PowTimeout as e:
             raise ResolveError(str(e) or "tiempo agotado resolviendo la "
                                "verificación")
-        status, ver = api("/embed/captcha/verify", {
+        verify_body = {
             "pow_token": pow_token,
             "solution": str(solution),
-        })
+        }
+        if fingerprint:
+            verify_body["fingerprint"] = fingerprint
+        status, ver = api("/embed/captcha/verify", verify_body)
         if status != 200:
             fail_status(status, ver)
         token = ver.get("token")
@@ -529,21 +712,22 @@ def resolve_byse(page_url):
                                "anti-bots")
         return token
 
-    token = captcha_token() if settings.get("captcha_required", True) else None
+    fingerprint = attest_fingerprint()
+    token = (captcha_token(fingerprint)
+             if settings.get("captcha_required", True) else None)
 
-    def playback(tok):
+    def playback(tok, fp):
+        body = {"fingerprint": fp} if fp else {"fingerprint": {}}
         extra = {"X-Captcha-Token": tok} if tok else None
-        return api("/embed/playback", {"fingerprint": {}}, extra)
+        return api("/embed/playback", body, extra)
 
-    status, data = playback(token)
+    status, data = playback(token, fingerprint)
     if status == 428 and token is None:
         # Aunque settings diga que no hace falta, el playback puede exigirlo.
-        token = captcha_token()
-        status, data = playback(token)
+        token = captcha_token(fingerprint)
+        status, data = playback(token, fingerprint)
     if status != 200:
-        if status in (404, 410, 428, 429):
-            fail_status(status, data)
-        raise ResolveError(f"el servidor respondió HTTP {status}")
+        fail_status(status, data)
 
     pb = data.get("playback") if isinstance(data, dict) else None
     if not isinstance(pb, dict):
@@ -560,7 +744,9 @@ def resolve_byse(page_url):
         url = ""
     if not url:
         raise ResolveError("la fuente del vídeo no está disponible")
-    return url, origin + "/", {}
+    # El CDN de Delta rechaza el UA de iPhone (404 en el m3u8); mpv debe
+    # usar el mismo navegador de escritorio que la atestación.
+    return url, origin + "/", {"User-Agent": _BYSE_ACCESS_UA}
 
 
 # ----------------------------------------------------------------- VOE -- #
@@ -700,8 +886,8 @@ _HOST_MAP = (
     (("masukestin.com",), resolve_lulu, "Alpha"),
     # Espejos VOE de Gamma: dominios «worker» que rotan entre entregas del
     # catálogo; la web oficial de VOE redirige unos a otros.
-    (("allisonargueworker.com", "caseyseemavoid.com", "juliaeachsomeone.com",
-      "johnfullwonder.com"),
+    (("brittanytotalunder.com", "allisonargueworker.com",
+      "caseyseemavoid.com", "juliaeachsomeone.com", "johnfullwonder.com"),
      resolve_voe, "Gamma"),
 )
 
@@ -723,14 +909,14 @@ _POISON_HOSTS = ("byseragci.com", "biseraguci.com", "luluvdoq.com",
                  "masukestn.com", "disabled.invalid", "luluvdoo.com")
 
 # Servidor (por nombre) → dominio real de la página de reproducción.
-# Gamma y Épsilon con los valores descifrados de los embeds `kce1.c2_…`
-# actuales (allisonargueworker.com / lplaygo.com); los espejos antiguos
-# (johnfullwonder.com, lulustream.com) siguen funcionando vía redirect.
+# Valores descifrados de los embeds `kce1.c2_…` actuales
+# (brittanytotalunder.com / byseraguci.com / luplaylu.com / masukestin.com);
+# los espejos antiguos siguen funcionando vía redirect.
 CANONICAL_EMBEDS = {
     "delta": "https://byseraguci.com/",
-    "epsilon": "https://lplaygo.com/",
+    "epsilon": "https://luplaylu.com/",
     "alpha": "https://masukestin.com/",
-    "gamma": "https://allisonargueworker.com/",
+    "gamma": "https://brittanytotalunder.com/",
 }
 
 

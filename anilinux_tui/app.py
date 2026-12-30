@@ -1643,12 +1643,22 @@ class App:
                 self._hypr_fullscreen(False, True)
             raise
         ipc_path = _tf.gettempdir() + "/anilinux-mpv-%d" % os.getpid()
+        # Un servidor puede exigir un User-Agent concreto (Delta rechaza el
+        # de iPhone en su CDN); se aplica con --user-agent en vez de
+        # duplicarlo en --http-header-fields.
+        extra_headers = dict(headers or {})
+        user_agent = extractors.IOS_UA
+        for _hk in list(extra_headers):
+            if _hk.lower() == "user-agent":
+                _hv = str(extra_headers.pop(_hk) or "").strip()
+                if _hv:
+                    user_agent = _hv
         argv = ["mpv"] + vo_args + [
                     "--hls-bitrate=max", "--msg-level=all=error",
                     "--input-terminal=no", "--input-ipc-server=" + ipc_path,
                     "--no-ytdl",
                     "--referrer=" + (referer or ""),
-                    "--user-agent=" + extractors.IOS_UA]
+                    "--user-agent=" + user_agent]
         # Cabeceras extra que exige el CDN de ese servidor (p. ej. Épsilon
         # rechaza el m3u8 sin Accept-Language); van por servidor, no en
         # todas las peticiones, porque otros CDN las toleran pero no las
@@ -1656,7 +1666,7 @@ class App:
         # token firmado de un solo uso (Gamma/VOE daba código 2), y en
         # --http-header-fields las comas se escapan (\,) o mpv parte el
         # valor en cabeceras falsas.
-        for _hk, _hv in (headers or {}).items():
+        for _hk, _hv in extra_headers.items():
             _hv = str(_hv).replace("\\", "\\\\").replace(",", "\\,")
             argv.append("--http-header-fields=%s: %s" % (_hk, _hv))
         if start_ms and int(start_ms) > 1000:
