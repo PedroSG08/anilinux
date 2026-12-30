@@ -45,6 +45,7 @@ import urllib.parse
 import urllib.request
 
 from .aesgcm import gcm_decrypt
+from .pow import PowTimeout, solve_pow
 
 IOS_UA = ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) "
           "AppleWebKit/605.1.15 (KHTML like Gecko) "
@@ -320,6 +321,8 @@ def resolve_lulu(page_url):
         "Upgrade-Insecure-Requests": "1",
     })
     low = html.lower()
+    if "maintenance mode" in low:
+        raise ResolveError("el servidor está en mantenimiento temporal")
     for hint in _DEAD_HINTS:
         if hint in low:
             raise ResolveError("el archivo ya no está disponible en el servidor")
@@ -360,32 +363,8 @@ def _b64u(s):
     return base64.b64decode(s + "=" * (-len(s) % 4))
 
 
-def resolve_byse(page_url):
-    """Byse (Delta): GET /api/videos/{id} + AES-256-GCM (flujo yl2)."""
-    origin = origin_of(page_url)
-    if not origin:
-        raise ResolveError("URL de página inválida")
-    # Solo el último segmento del path (sin query/fragmento pegados)
-    video_id = urllib.parse.urlparse(page_url).path.rstrip("/").rsplit("/", 1)[-1]
-    headers = {
-        "User-Agent": IOS_UA,
-        "Accept": ACCEPT_JSON,
-        "Accept-Language": ACCEPT_LANG,
-        "Referer": page_url,
-        "Origin": origin,
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Dest": "empty",
-        "Cache-Control": "no-cache",
-        "Pragma": "no-cache",
-    }
-    body = _http(origin + "/api/videos/" +
-                 urllib.parse.quote(video_id, safe=""), headers)
-    try:
-        data = json.loads(body)
-    except ValueError:
-        raise ResolveError("el servidor devolvió una respuesta inválida")
-    pb = data.get("playback") or {}
+def _byse_decrypt_playback(pb):
+    """Descifra el bloque `playback` AES-256-GCM de Byse."""
     iv_s, payload_s = pb.get("iv"), pb.get("payload")
     parts = pb.get("key_parts") or []
     if not iv_s or not payload_s or not parts:
@@ -431,11 +410,154 @@ def resolve_byse(page_url):
 
     try:
         raw = plain.decode("utf-8", "replace").lstrip("\ufeff")
-        info = json.loads(raw)
-        sources = info.get("sources") or []
-        url = sources[0].get("url")
-    except (ValueError, IndexError, AttributeError):
+        return json.loads(raw)
+    except ValueError:
         raise ResolveError("el descifrado devolvió datos inesperados")
+
+
+def resolve_byse(page_url):
+    """Byse (Delta): embed migrado a captcha PoW + playback cifrado.
+
+    Flujo del reproductor web:
+      GET  /api/videos/{id}/embed/settings
+      POST /api/videos/{id}/embed/captcha         -> nonce, dificultad, token
+      resolver nonce con el hash del reproductor (pow.py)
+      POST /api/videos/{id}/embed/captcha/verify  -> token de captcha
+      POST /api/videos/{id}/embed/playback        con X-Captcha-Token
+      descifrar `playback` (AES-256-GCM, key_parts rotados por versión)
+    """
+    origin = origin_of(page_url)
+    if not origin:
+        raise ResolveError("URL de página inválida")
+    # Solo el último segmento del path (sin query/fragmento pegados)
+    video_id = urllib.parse.urlparse(page_url).path.rstrip("/").rsplit("/", 1)[-1]
+    if not video_id:
+        raise ResolveError("URL de página inválida")
+    api_base = origin + "/api/videos/" + urllib.parse.quote(video_id, safe="")
+    headers = {
+        "User-Agent": IOS_UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": ACCEPT_LANG,
+        "Referer": page_url,
+        "Origin": origin,
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Dest": "empty",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+    }
+
+    def api(path, payload=None, extra=None):
+        url = api_base + path
+        h = dict(headers)
+        if extra:
+            h.update(extra)
+        data = None
+        method = "GET"
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            h["Content-Type"] = "application/json"
+            method = "POST"
+        req = urllib.request.Request(url, data=data, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                status = r.status
+                raw = r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            status = e.code
+            try:
+                raw = e.read().decode("utf-8", "replace")
+            except Exception:
+                raw = ""
+        except (urllib.error.URLError, socket.timeout, OSError) as e:
+            raise ResolveError(
+                f"sin conexión con el servidor ({e.__class__.__name__})")
+        try:
+            obj = json.loads(raw) if raw else {}
+        except ValueError:
+            obj = {}
+        return status, obj
+
+    def fail_status(status, obj=None, what="el servidor"):
+        if status in (404, 410):
+            raise ResolveError("el archivo ya no está disponible (HTTP %s)" %
+                               status)
+        if status == 429:
+            raise ResolveError("el servidor está limitando las peticiones; "
+                               "intenta de nuevo en unos segundos")
+        if status == 428:
+            raise ResolveError("el servidor exige una verificación "
+                               "anti-bots adicional")
+        raise ResolveError(f"{what} respondió HTTP {status}")
+
+    status, settings = api("/embed/settings")
+    if status != 200:
+        fail_status(status, settings)
+    if isinstance(settings, dict) and settings.get("premium_only"):
+        raise ResolveError("el vídeo requiere una cuenta premium en Delta")
+
+    def captcha_token():
+        status, ch = api("/embed/captcha", {})
+        if status != 200:
+            fail_status(status, ch)
+        nonce = ch.get("pow_nonce")
+        pow_token = ch.get("pow_token")
+        if not nonce or not pow_token:
+            raise ResolveError("el servidor no entregó el desafío anti-bots")
+        try:
+            difficulty = int(ch.get("pow_difficulty") or 0)
+        except (TypeError, ValueError):
+            difficulty = 0
+        try:
+            solution = solve_pow(nonce, difficulty, timeout=20.0)
+        except PowTimeout as e:
+            raise ResolveError(str(e) or "tiempo agotado resolviendo la "
+                               "verificación")
+        status, ver = api("/embed/captcha/verify", {
+            "pow_token": pow_token,
+            "solution": str(solution),
+        })
+        if status != 200:
+            fail_status(status, ver)
+        token = ver.get("token")
+        if ver.get("status") != "ok" or not token:
+            reason = ver.get("reason") or ver.get("error") or ""
+            if reason == "pow_failed":
+                raise ResolveError("el servidor rechazó la prueba "
+                                   "anti-bots (pow_failed)")
+            raise ResolveError("el servidor rechazó la verificación "
+                               "anti-bots")
+        return token
+
+    token = captcha_token() if settings.get("captcha_required", True) else None
+
+    def playback(tok):
+        extra = {"X-Captcha-Token": tok} if tok else None
+        return api("/embed/playback", {"fingerprint": {}}, extra)
+
+    status, data = playback(token)
+    if status == 428 and token is None:
+        # Aunque settings diga que no hace falta, el playback puede exigirlo.
+        token = captcha_token()
+        status, data = playback(token)
+    if status != 200:
+        if status in (404, 410, 428, 429):
+            fail_status(status, data)
+        raise ResolveError(f"el servidor respondió HTTP {status}")
+
+    pb = data.get("playback") if isinstance(data, dict) else None
+    if not isinstance(pb, dict):
+        raise ResolveError("el API no entregó datos de reproducción")
+    info = _byse_decrypt_playback(pb)
+    try:
+        sources = info.get("sources") or []
+        url = ""
+        for src in sources:
+            if isinstance(src, dict) and src.get("url"):
+                url = src["url"]
+                break
+    except (AttributeError, TypeError):
+        url = ""
     if not url:
         raise ResolveError("la fuente del vídeo no está disponible")
     return url, origin + "/", {}
